@@ -11,7 +11,7 @@ goapp/bin/
 goapp/output/
 goapp/_smoke/
 goapp/webview2/
-run/
+/run/
 *.log
 *.error.txt
 tdx_blocks_cache.json
@@ -31,7 +31,7 @@ zt_*.csv
 events_*.csv
 pool_audit_*.csv
 # 在线刷新的板块副本（别把它当夹具带着走）
-tdx_online/
+/tdx_online/
 
 # —— 探针残骸：goapp/debug 只带源码与失败基线名单（本机 70 MB，其余不进仓库）——
 # 注意 `debug/**.json` 这种写法**不跨目录**（`**` 只有作为独立路径段才等于"任意深度"），
@@ -67,12 +67,15 @@ docs/前端功能清单.md
 PROVENANCE.md
 
 # —— 原型、冻结的板块原件、第三方运行时 DLL（都不是本项目的源码产物）——
-spike/
-tdx/
-webview2/
+# **必须带前导斜杠锚到仓库根**：无斜杠的模式匹配任意深度，
+# 2026-12-01 现场就因此把 `goapp/internal/tdx/`（协议包）和 vendor 里的 webview2 包一起忽略了，
+# 克隆出来的仓库根本编不过（`go vet` 报 package dingpan/internal/tdx is not in std）。
+/spike/
+/tdx/
+/webview2/
 
 # —— 杂散文件 ——
-logview_test.go
+/logview_test.go
 
 # —— 二进制分发包（scripts/package.ps1 产出，走 GitHub Release 资产，不进 git）——
-dist/
+/dist/
