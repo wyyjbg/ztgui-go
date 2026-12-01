@@ -223,4 +223,14 @@ foreach ($d in Get-ChildItem -Directory $stage) {
   $h = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
   Write-Host ("  {0}  {1:N0} B  二进制={2}  sha256={3}" -f (Split-Path $zip -Leaf), (Get-Item $zip).Length, ($bins -join ','), $h)
 }
+# 发布级校验清单：每次打包**自动重算**（2026-12-01 现场漂过一次——重打二进制后忘了重算
+# dist\SHA256SUMS-v*.txt，结果 Release 正文里是新哈希、资产里那份还是旧哈希，两边对不上）。
+$relSums = New-Object Collections.Generic.List[string]
+foreach ($f in Get-ChildItem -File $outRoot -Filter "ztgui-v$Version-*.zip" | Sort-Object Name) {
+  $relSums.Add((Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLower() + "  " + $f.Name)
+}
+$relSumsPath = Join-Path $outRoot "SHA256SUMS-v$Version.txt"
+[IO.File]::WriteAllText($relSumsPath, (($relSums -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+Write-Output ("发布级校验清单：" + $relSumsPath)
+foreach ($s in $relSums) { Write-Output ("  " + $s) }
 Write-Host "OK：分发包在 $outRoot（暂存目录 $stage 留着，自己看一眼再删）"
