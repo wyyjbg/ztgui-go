@@ -1,0 +1,123 @@
+# 涨停盯盘（Go 版）
+
+A 股「涨停板」盯盘终端，Go 实现。**只依赖通达信免费行情服务**（就是免费版通达信客户端连的那批 7709 行情站），
+不读本机通达信安装目录、不要求装通达信、不要数据库、不要浏览器内核。
+
+原为 Python 版（`zt_gui.py` / `zt_monitor.py`），本仓库是它的**整体 Go 迁移**：判定口径逐字段对齐，
+用跨语言夹具对拍，换语言不改结论。
+
+**当前版本 v0.1** ｜ 完整操作与设计说明：**[docs/操作说明.md](docs/操作说明.md)**
+预编译二进制：见 [Releases](releases)（Windows x86_64、macOS arm64 + x86_64，带 SHA-256）
+
+---
+
+## 它能做什么
+
+| 页签 | 内容 |
+|---|---|
+| 涨停列表 | 当日进入状态机的每只股票一行：状态 / 首封 / 末封 / 开板 / 板型 / 连板 / N天M板 / 现价 / 涨幅 / 封单金额 / 封成比 / 换手 / 流通市值 / 最热概念 / 所属风格板块（后端 41 字段，界面显示 17 列） |
+| 晋级率曲线 | 以昨日涨停池为分母的晋级率分钟级曲线，叠各连板档位与当日涨停家数 |
+| 板块热度 | 概念/风格板块的涨停家数与代表个股（按封单） |
+| 概念100日走势 | 概念指数 100 根日K 的结构指标（区间/20日/5日/今日/距高点/MA20/涨跌家数/宽度） |
+| 周期相位 | 269 个概念 × 60 个交易日的六相周期（一致/分歧/承接修复/二阶段/退潮/背离）＋逐行判定理由 |
+| 辨识度·信号 | 概念内的龙头 / 新卡位排名与命中的维度证据 |
+| 情绪温度 | 逐日情绪温度折线 + 880003 平均股价日K，共用同一套交易日轴 |
+| 事件流 | 封板/开板等状态跃迁告警 |
+| 日志 | 引擎与取数的自证行（缓存命中了几次、哪一层在等锁，都写在日志里） |
+
+判定只用 7709 的数据；东财公开接口**只喂显示列**（换手率、流通市值、行业→封成比的分母），不参与涨跌停判定 —— 这条分界是整个程序最重要的口径纪律。
+
+## 技术栈
+
+- **Go 1.27.3+**（实测 go1.27.4），**无 cgo**（`CGO_ENABLED=0`），`vendor/` 依赖快照 ⇒ 断网可编译
+- 界面默认 **MyGo**（原生自绘：Windows=D3D11、macOS=Metal，经 purego 绑定，不要 WebView2）；
+  另有 `-tags wailsui` 的 **Wails/WebView2** 回滚口，靠编译标签切换，引擎与绑定完全不分支
+- 行情协议自行实现（五档 0x053e / 日K 0x052d / 分时 0x0fb4 / 逐笔 0x0fb5 / 名称表 0x0450 / 板块文件 0x02c5+0x06b9 / 板块指数 880xxx）
+- 展示口径集中在 `goapp/internal/present`（表、列、单元格文本、排序语义），两个界面共用同一份
+
+## 跨平台
+
+| 平台 | 状态 |
+|---|---|
+| Windows x86_64 | ✅ 主用平台（控制台版 + 无窗口版 + 回滚口） |
+| macOS arm64 / x86_64 | ✅ 从 Windows 交叉编译并打包（Mach-O 架构、编译标签、zip 执行位都自证过）；⚠ **尚未在 macOS 真机运行过** |
+| Windows ARM64 | 可编：`scripts/package.ps1 -WindowsArm64` |
+| Linux | 代码无 Linux 专属分支（MyGo 有 linux 后端），缺一次真机验证，故未打包 |
+
+没有 cgo 是交叉编译成立的前提：界面库在运行时绑定系统图形 API，不是编译期链接 C 库。
+
+## 快速开始
+
+```powershell
+# Windows：下载 Releases 里的 zip，解压到任意可写目录，双击 run.cmd
+bin\ztgui.exe --version      # 确认版本
+bin\ztgui.exe --smoke -v     # 验站点链路（连接 → 证券列表 → 五档 → 日K → 分时）
+bin\ztgui-gui.exe            # 起界面
+```
+
+```sh
+# macOS：解压后
+xattr -d com.apple.quarantine run.command bin/ztgui-arm64 bin/ztgui-x86_64
+./run.command --smoke -v
+./run.command
+```
+
+源码构建：
+
+```powershell
+cd goapp
+go build -tags production -o bin/ztgui-gui.exe .      # 必须带 -tags production
+```
+
+## 仓库结构
+
+```
+goapp/            Go 模块（module dingpan）
+  main.go           参数、工作目录、日志、界面通道选择
+  internal/tdx/     7709 协议与选站
+  internal/engine/  状态机、全市场涨停池扫描、连板/晋级率、周期相位、辨识度、事件
+  internal/api/     界面绑定、缓存层、换日重载、盘后"当日已定盘"降级
+  internal/present/ 表/列/单元格文本的唯一口径（两个界面共用）
+  internal/uiapp/   MyGo 界面（图表是纯计算层，headless 可测）
+  frontend/         Wails 回滚口的手写 HTML/JS（//go:embed）
+  testdata/golden/  跨语言对拍夹具（**本仓库不带**，见下）
+  vendor/           依赖快照（离线编译）
+docs/             操作说明（含 9 张页签截图与逐页设计说明）
+scripts/          build.ps1 / test.ps1 / package.ps1 / run.ps1
+packaging/        发布包里的说明与素材
+```
+
+## 测试与门禁
+
+```powershell
+powershell -File scripts/test.ps1        # gofmt + go vet（两套标签）+ go test + 前端 JS 自检
+powershell -File scripts/build.ps1       # 三个 exe + 版本号自证（--version 读回）
+powershell -File scripts/package.ps1     # 打 Windows + macOS 发布包（自证 Mach-O/PE/zip）
+```
+
+**换一台干净机器跑 `go test ./...` 会有 21 个 fail**，报错全是「找不到文件」——那些用例**只读跨语言对拍夹具**
+（`goapp/testdata/golden/`，未随仓库分发，夹具来自 Python 侧导出）。所以改动的验收口径是
+「**失败名单不扩大**」：`scripts/test.ps1` 会自动与 `goapp/debug/baseline_fails.txt`（22 条）逐名比对并报「新增失败」。
+
+前端另有三套 `.mjs` 自检（需要 Node，无 node_modules），只覆盖 Wails 那套 HTML/JS；
+MyGo 界面的等价自检在 Go 里（`goapp/internal/uiapp/*_test.go`，用 headless 渲染器真画一帧再数像素）。
+
+## 已知限制（v0.1）
+
+- macOS 版未在真机运行过（只验到编译与包结构）；
+- 盘中逐笔命令对**当天**常返回 0 笔，故「开板」列盘中走 1 分钟分时下限口径，收盘后才用逐笔重建；
+- 免费行情的快照粒度不是毫秒级 tick；
+- `seal_minutes` 跨午的算法与 Python 版尚未统一（要两边同步改，没同步前不动）；
+- 界面暂无列头排序入口与叠加对比。
+
+详见 [docs/操作说明.md §10](docs/操作说明.md)。
+
+## 数据源与使用边界
+
+行情数据的所有权与可用性属于数据提供方。本程序只使用公开可连的通达信免费行情服务与公开财经接口，
+不绕过访问控制、不重分发行情数据；内置的站点列表就是免费客户端用的那批公开行情站，可用 `--host/--port` 覆盖。
+程序里的缓存层、取数节流、"当日已定盘后停止重取"等设计，都是为**低负载**写的。
+
+## 许可
+
+MIT（见 [LICENSE](LICENSE)）。第三方依赖的许可证见 `goapp/vendor/` 内各自LICENSE。

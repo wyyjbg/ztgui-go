@@ -1,0 +1,78 @@
+# ---------------------------------------------------------------------------
+# 发布仓库的忽略清单。两条纪律写在名字里：
+#   ① 运行产物一律不带（第一次跑就会在 --dir 下重新生成）；
+#   ② 内部文档与原始数据不带（含站点实测细节、复盘、第三方 DLL、从行情站下载的板块原件）。
+# debug/ 用「按扩展名忽略 + 显式留 baseline_fails.txt」而不是一句 goapp/debug/：
+# 目录本身被忽略的话，git 不会进去，里面的 negation 全部失效（老坑）。
+# ---------------------------------------------------------------------------
+
+# —— 运行产物 ——
+goapp/bin/
+goapp/output/
+goapp/_smoke/
+goapp/webview2/
+run/
+*.log
+*.error.txt
+tdx_blocks_cache.json
+bars_cache_*.json
+static_cache_*.json
+tick_sum_*.json
+zt_pool_bars_cache.json
+block_trend_cache.json
+# Go 专用产物（不与 Python 共用，见 goapp/API.md §3）
+cycle_bars_cache.json
+trend_bars_cache.json
+security_names_cache.json
+zt_pool_scan_state.json
+*.tmp
+state_*.json
+zt_*.csv
+events_*.csv
+pool_audit_*.csv
+# 在线刷新的板块副本（别把它当夹具带着走）
+tdx_online/
+
+# —— 探针残骸：goapp/debug 只带源码与失败基线名单（本机 70 MB，其余不进仓库）——
+# 注意 `debug/**.json` 这种写法**不跨目录**（`**` 只有作为独立路径段才等于"任意深度"），
+# 2026-12-01 现场就漏了 goapp/debug/st_dir/*.json —— 所以顶层与递归各写一行。
+goapp/debug/*.png
+goapp/debug/**/*.png
+goapp/debug/*.json
+goapp/debug/**/*.json
+goapp/debug/*.log
+goapp/debug/**/*.log
+goapp/debug/*.txt
+goapp/debug/**/*.txt
+goapp/debug/*.csv
+goapp/debug/**/*.csv
+goapp/debug/*.bak
+goapp/debug/**/*.bak
+goapp/debug/*.lock
+goapp/debug/**/*.lock
+goapp/debug/*.exe
+goapp/debug/**/*.exe
+goapp/debug/*.py
+goapp/debug/**/*.py
+goapp/debug/*.ps1
+goapp/debug/**/*.ps1
+!goapp/debug/baseline_fails.txt
+
+# —— 内部文档（写满了站点 IP、报文细节与逐日复盘，不发公开仓库）——
+docs/GO_在线取数地图.md
+docs/GO_迁移结果.md
+docs/扫尾清单.md
+docs/MyGo_API_清单.md
+docs/前端功能清单.md
+PROVENANCE.md
+
+# —— 原型、冻结的板块原件、第三方运行时 DLL（都不是本项目的源码产物）——
+spike/
+tdx/
+webview2/
+
+# —— 杂散文件 ——
+logview_test.go
+
+# —— 二进制分发包（scripts/package.ps1 产出，走 GitHub Release 资产，不进 git）——
+dist/

@@ -1,0 +1,25 @@
+# 行尾与文本性：这个项目里"行尾错了就坏"的地方比一般仓库多，写死。
+#   *.ps1  必须 CRLF + UTF-8 **带 BOM**（PowerShell 5.1 无 BOM 会把中文按 ANSI 读 → 假语法错）
+#   *.command / *.sh 必须 LF（CRLF 会让 sh 报语法错）
+* text=auto
+*.go text eol=lf
+*.md text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.ps1 text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.txt text eol=crlf
+*.png binary
+*.jpg binary
+*.dat binary
+*.cfg binary
+*.exe binary
+*.dll binary
+*.zip binary

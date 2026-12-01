@@ -1,0 +1,103 @@
+<!doctype html>
+<!-- devstub：不连 Wails，用假绑定 + 真实夹具数据跑 index.html 的全套前端代码 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>涨停盯盘 · 前端桩（无后端）</title>
+<link rel="stylesheet" href="../frontend/assets/style.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand">涨停盯盘 <span class="go">桩</span></div>
+  <div class="grp">
+    <button id="btnStart" class="primary">启动</button>
+    <button id="btnStop">停止</button>
+    <select id="mode"><option value="full">全市场五档</option><option value="zt">只盯已跟踪候选</option><option value="off">暂停取数</option></select>
+  </div>
+  <div class="grp">
+    <button id="btnCycle">刷新周期</button>
+    <select id="cycleDays"><option value="20">20 日</option><option value="40">40 日</option><option value="60">60 日</option></select>
+    <button id="btnCharts">重取图表</button>
+  </div>
+  <div class="grp grow">
+    <input id="filter" type="search" placeholder="过滤：代码 / 名称 / 概念 / 风格">
+    <button id="btnCsv">导出 CSV</button>
+  </div>
+  <div id="status" class="status">桩模式</div>
+</header>
+<nav id="tabs">
+  <button data-tab="rows" class="on">涨停列表</button>
+  <button data-tab="promo">晋级率</button>
+  <button data-tab="heat">板块热度</button>
+  <button data-tab="trend">概念走势</button>
+  <button data-tab="phase">周期相位</button>
+  <button data-tab="ident">辨识度·信号</button>
+  <button data-tab="temp">情绪温度</button>
+  <button data-tab="events">事件流</button>
+  <button data-tab="logs">日志</button>
+</nav>
+<main id="main">
+  <div id="panes">
+    <section id="pane-rows" class="pane on">
+      <div class="panehead"><span id="rowsMeta">0 只</span></div>
+      <div id="tblRows" class="tblwrap"></div>
+    </section>
+    <section id="pane-promo" class="pane"><canvas id="cvPromo"></canvas><div class="cap">晋级率（桩数据）</div></section>
+    <section id="pane-heat" class="pane"><canvas id="cvHeat"></canvas><div class="cap">概念热度</div></section>
+    <section id="pane-trend" class="pane"><div class="cap">概念 100 日走势：中间那块图已按要求删除，图在右侧（上=该概念当日分时，下=它的日K，随左侧选中的概念指数联动）</div></section>
+    <section id="pane-phase" class="pane">
+      <div class="panehead"><span id="phaseMeta">周期</span></div>
+      <div id="tblPhase" class="tblwrap"></div>
+    </section>
+    <section id="pane-ident" class="pane"><div id="identBox"></div></section>
+    <section id="pane-temp" class="pane"><canvas id="cvTemp"></canvas><div class="cap">情绪温度 + 平均股价</div></section>
+    <section id="pane-events" class="pane"><div id="tblEvents" class="tblwrap"></div></section>
+    <section id="pane-logs" class="pane"><pre id="logBox"></pre></section>
+  </div>
+  <aside id="side">
+    <div class="sidehead"><span id="chartTitle">桩模式</span><span id="chartMeta" class="dim"></span></div>
+    <div class="chartbox"><canvas id="cvMinute"></canvas></div>
+    <div class="chartbox"><canvas id="cvDay"></canvas></div>
+    <div id="sideInfo" class="sideinfo"></div>
+  </aside>
+</main>
+<footer id="foot"><span id="footLeft">桩</span><span id="footRight" class="dim"></span></footer>
+
+<div id="stubErr" style="position:fixed;right:8px;bottom:28px;max-width:46vw;background:#3a1518;color:#ffd7d7;
+  border:1px solid #7a2a30;padding:6px 8px;font:12px/1.5 monospace;display:none;white-space:pre-wrap;z-index:99"></div>
+
+<script>
+window.__ERRS = [];
+window.onerror = function (m, s, l, c) {
+  window.__ERRS.push(String(m) + ' @' + (s || '') + ':' + l);
+  var el = document.getElementById('stubErr');
+  el.style.display = 'block';
+  el.textContent = 'JS 错误：\n' + window.__ERRS.join('\n');
+  return false;
+};
+</script>
+<script src="devstub_data.js"></script>
+<script src="stub.js"></script>
+<script src="../frontend/assets/charts.js"></script>
+<script src="../frontend/assets/table.js"></script>
+<script src="../frontend/assets/app.js"></script>
+<script>
+// 2.5 秒后把自检结果写进 DOM（headless 用 --virtual-time-budget 就能拿到）
+setTimeout(function () {
+  try {
+    var r = window.__stubReport ? window.__stubReport() : {};
+    var pre = document.createElement('pre');
+    pre.id = 'stubReport';
+    pre.style.display = 'none';
+    pre.textContent = JSON.stringify(r);
+    document.body.appendChild(pre);
+  } catch (e) {
+    var pre2 = document.createElement('pre');
+    pre2.id = 'stubReport';
+    pre2.textContent = JSON.stringify({ fatal: String(e), errors: window.__ERRS || [] });
+    document.body.appendChild(pre2);
+  }
+}, 2500);
+</script>
+</body>
+</html>

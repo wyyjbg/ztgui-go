@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>涨停盯盘 · Go/Wails</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand">涨停盯盘 <span class="go">Go</span></div>
+  <div class="grp">
+    <button id="btnStart" class="primary">启动</button>
+    <button id="btnStop">停止</button>
+    <select id="mode" title="取数模式">
+      <option value="full">全市场五档</option>
+      <option value="zt">只盯已跟踪候选</option>
+      <option value="off">暂停取数</option>
+    </select>
+  </div>
+  <div class="grp">
+    <button id="btnCycle">刷新周期</button>
+    <select id="cycleDays">
+      <option value="20">20 日</option>
+      <option value="40">40 日</option>
+      <option value="60">60 日</option>
+    </select>
+    <button id="btnCharts">重取图表</button>
+  </div>
+  <div class="grp grow">
+    <input id="filter" type="search" placeholder="过滤：代码 / 名称 / 概念 / 风格">
+    <button id="btnCsv" title="导出当前页签为 CSV">导出 CSV</button>
+  </div>
+  <div id="status" class="status">未连接</div>
+</header>
+
+<!-- 统计条第二行：晋级率摘要 + 口径差异（= zt_gui.py:663-669 _statbar 的 promo_lbl / promo_note） -->
+<div id="promoBar">
+  <span id="promoLbl">晋级率：计算中…</span>
+  <span id="promoNote"></span>
+</div>
+
+<nav id="tabs">
+  <button data-tab="rows" class="on">涨停列表</button>
+  <button data-tab="promo">晋级率曲线</button>
+  <button data-tab="heat">板块热度</button>
+  <button data-tab="trend">概念100日走势</button>
+  <button data-tab="phase">周期相位</button>
+  <button data-tab="ident">辨识度·信号</button>
+  <button data-tab="temp">情绪温度</button>
+  <button data-tab="events">事件流</button>
+  <button data-tab="logs">日志</button>
+</nav>
+
+<main id="main">
+  <div id="panes">
+    <section id="pane-rows" class="pane on">
+      <div class="panehead"><span id="rowsMeta">0 只</span>
+        <span class="legend"><i class="k sealed" title="现价=涨停价且卖一无量"></i>封板 <i
+          class="k touch" title="现价仍在涨停价上、但卖一有量：曾封过=炸板，从未封住=触板"></i>触板/炸板 <i
+          class="k fall" title="现价跌破涨停价：曾封过=跌回，从未封住=触板回落"></i>跌回</span>
+      </div>
+      <div id="tblRows" class="tblwrap"></div>
+    </section>
+
+    <!-- 晋级率曲线：控件与文案照 zt_gui.py:698-717（_tabs 里的 fr5） -->
+    <section id="pane-promo" class="pane">
+      <div class="panehead">
+        <label class="ck"><input id="curveSmall" type="checkbox"><span>显示小样本档位(昨日<3只)</span></label>
+        <label class="ck"><input id="curveZt" type="checkbox" checked><span>右轴：当日涨停家数</span></label>
+        <span class="cap right">口径：某分钟仍封在涨停上的昨日 n 板只数 ÷ 昨日 n 板只数（分母固定）</span>
+      </div>
+      <div class="plot"><canvas id="cvPromo"></canvas></div>
+      <div id="curveNote" class="note"></div>
+    </section>
+
+    <!-- 板块热度：单选 + 三列表 + 双击联动，照 zt_gui.py:720-739（fr2） -->
+    <section id="pane-heat" class="pane">
+      <div class="panehead">
+        <label class="rd"><input type="radio" name="hotKind" value="concept" checked><span>概念板块</span></label>
+        <label class="rd"><input type="radio" name="hotKind" value="style"><span>风格板块</span></label>
+        <span class="cap right">双击某个板块 → 看它的 100 日日K走势</span>
+      </div>
+      <div id="tblHot" class="tblwrap"></div>
+    </section>
+
+    <!-- 概念100日走势：回看/数据源/联网/叠加/重新取数 + 13 列表；图在右侧（上=板块当日分时，下=概念 100 日K），
+         与左侧选中的概念指数联动。2026-11-28 按要求把页面中间那块图去掉了，
+         「看 日K/分时」单选也跟着删 —— 两张图现在同时显示，没得切。 -->
+    <section id="pane-trend" class="pane">
+      <div class="panehead toolbar">
+        <span class="lbl">回看</span>
+        <label class="rd"><input type="radio" name="trDays" value="60"><span>60日</span></label>
+        <label class="rd"><input type="radio" name="trDays" value="100" checked><span>100日</span></label>
+        <label class="rd"><input type="radio" name="trDays" value="180"><span>180日</span></label>
+        <label class="rd"><input type="radio" name="trDays" value="250"><span>250日</span></label>
+        <span class="lbl pad">数据源</span>
+        <label class="rd"><input type="radio" name="trSrc" value="auto" checked><span>自动</span></label>
+        <label class="rd"><input type="radio" name="trSrc" value="tdx7709"><span>只走7709在线</span></label>
+        <label class="rd"><input type="radio" name="trSrc" value="em"><span>东财</span></label>
+        <label class="ck pad"><input id="trOnline" type="checkbox" checked><span>联网（板块日K / 分时昨收都走 7709 在线；本机 vipdoc 已不再读）</span></label>
+        <label class="ck pad"><input id="trOverlay" type="checkbox"><span>叠加对比全部</span></label>
+        <button id="btnTrend">重新取数</button>
+        <span id="trBusy" class="right"></span>
+      </div>
+      <div id="tblTrend" class="tblwrap"></div>
+      <div id="trendNote" class="note">打开本页或点「重新取数」才会取板块日K；数据一律走 7709 在线（与列表同口径，本机 vipdoc 已不再读），取不到才退东财 BKxxxx。右侧上图=该概念当日分时（7709），下图=它的日K。</div>
+    </section>
+    <section id="pane-phase" class="pane">
+      <div class="panehead"><span id="phaseMeta">周期：未刷新</span>
+        <span class="legend"><i class="k s1"></i>S1 一致 <i class="k s2"></i>S2 分歧 <i class="k s3"></i>S3 承接修复 <i class="k s4"></i>S4 二阶段 <i class="k s9"></i>S9 退潮 <b>!</b>=背离</span>
+      </div>
+      <div id="tblPhase" class="tblwrap"></div>
+    </section>
+    <section id="pane-ident" class="pane"><div id="identBox"></div></section>
+    <section id="pane-temp" class="pane"><canvas id="cvTemp"></canvas><div class="cap">情绪温度（涨停相对 20 日均量 45 + 最高连板 30 + 封板率 25）—— 上图按要求只画折线（温度柱已取消）＋ 下图平均股价 880003</div></section>
+    <section id="pane-events" class="pane"><div id="tblEvents" class="tblwrap"></div></section>
+    <section id="pane-logs" class="pane"><pre id="logBox"></pre></section>
+  </div>
+
+  <aside id="side">
+    <div class="sidehead"><span id="chartTitle">选中一行看分时 / 日K</span>
+      <span id="chartMeta" class="dim"></span></div>
+    <div class="chartbox"><canvas id="cvMinute"></canvas></div>
+    <div class="chartbox"><canvas id="cvDay"></canvas></div>
+    <div id="sideInfo" class="sideinfo"></div>
+  </aside>
+</main>
+
+<footer id="foot">
+  <span id="footLeft">窗口已加载</span>
+  <span id="footRight" class="dim"></span>
+</footer>
+
+<script src="assets/charts.js"></script>
+<script src="assets/table.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

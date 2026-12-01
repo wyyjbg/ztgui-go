@@ -1,0 +1,139 @@
+/* 涨停盯盘 Go/Wails —— 深色主题，对应 zt_gui.py 的配色语义 */
+:root{
+  --bg:#12151a; --bg2:#171b22; --bg3:#1b1f26; --line:#2b3240;
+  --fg:#d8dee9; --dim:#8b95a5;
+  --up:#e0483f;      /* 涨/红（A 股习惯） */
+  --down:#1fa860;    /* 跌/绿 */
+  --s1:#e0483f; --s2:#e5a13c; --s3:#3fb27f; --s4:#7cc4e8; --s9:#6b7280; --s0:#3a4250;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);
+  font:13px/1.5 "Microsoft YaHei","PingFang SC",sans-serif;display:flex;flex-direction:column;overflow:hidden}
+
+/* ---------- 顶栏 ---------- */
+#bar{display:flex;align-items:center;gap:14px;padding:8px 12px;background:var(--bg2);
+  border-bottom:1px solid var(--line);flex:0 0 auto}
+.brand{font-weight:700;font-size:15px;letter-spacing:.5px;white-space:nowrap}
+.brand .go{color:#5aa9e6;font-size:11px;border:1px solid #2f4f68;border-radius:3px;padding:1px 4px;margin-left:4px}
+.grp{display:flex;align-items:center;gap:6px}
+.grp.grow{flex:1 1 auto}
+button,select,input[type=search]{background:var(--bg3);color:var(--fg);border:1px solid var(--line);
+  border-radius:4px;padding:5px 9px;font:inherit;cursor:pointer}
+input[type=search]{cursor:text;flex:1 1 auto;min-width:120px}
+button:hover{border-color:#42506a;background:#222732}
+button.primary{background:#26445e;border-color:#3a6a92}
+button.on{background:#2f5f45;border-color:#3f8a63}
+.status{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw}
+.status b{color:var(--fg);font-weight:600}
+.status .err{color:var(--up)}
+
+/* ---------- 页签 ---------- */
+#tabs{display:flex;gap:2px;padding:0 10px;background:var(--bg2);border-bottom:1px solid var(--line);
+  overflow-x:auto;flex:0 0 auto}
+#tabs button{border:none;border-radius:0;background:transparent;padding:8px 14px;color:var(--dim)}
+#tabs button.on{color:var(--fg);background:var(--bg);box-shadow:inset 0 -2px 0 #5aa9e6}
+
+/* ---------- 主区 ---------- */
+#main{flex:1 1 auto;display:flex;min-height:0}
+#panes{flex:1 1 auto;min-width:0;position:relative}
+.pane{display:none;height:100%;padding:0;flex-direction:column;min-height:0}
+.pane.on{display:flex}
+.panehead{display:flex;align-items:center;gap:10px;padding:6px 10px;color:var(--dim);font-size:12px;
+  border-bottom:1px solid var(--line)}
+.panehead .legend{margin-left:auto;display:flex;align-items:center;gap:8px}
+.legend .k{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:3px}
+.k.sealed{background:var(--up)} .k.touch{background:#e5a13c} .k.fall{background:#8a6f4a}
+.k.s1{background:var(--s1)} .k.s2{background:var(--s2)} .k.s3{background:var(--s3)}
+.k.s4{background:var(--s4)} .k.s9{background:var(--s9)}
+canvas{display:block;width:100%;height:100%}
+#pane-heat,#pane-trend,#pane-temp,#pane-promo{padding:10px;gap:8px}
+#pane-temp>canvas{flex:1 1 auto;min-height:0;background:var(--bg2);border:1px solid var(--line);border-radius:6px}
+.cap{color:var(--dim);font-size:12px}
+#logBox{flex:1 1 auto;margin:0;padding:10px 12px;overflow:auto;background:var(--bg2);
+  font:12px/1.6 Consolas,"Courier New",monospace;white-space:pre-wrap;color:#b9c2cf}
+
+/* ---------- 统计条第二行：晋级率摘要（= zt_gui.py:663-669 的 promo_lbl / promo_note） ---------- */
+#promoBar{flex:0 0 auto;display:flex;gap:12px;align-items:baseline;
+  padding:3px 12px 5px;background:var(--bg2);border-bottom:1px solid var(--line)}
+#promoLbl{color:#ffd166;font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#promoNote{color:#9aa3ad;font-size:12px;margin-left:auto;text-align:right}
+
+/* ---------- 三个页签的工具条 / 图区 / 读数（文案与控件照 Python） ---------- */
+.panehead.toolbar{flex-wrap:wrap;row-gap:4px}
+.panehead .lbl{color:var(--fg)}
+.panehead .lbl.pad,.panehead .ck.pad{margin-left:12px}
+.panehead .right{margin-left:auto}
+.panehead .cap.right{color:#8a8f98}
+.panehead .ck,.panehead .rd{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--fg)}
+.panehead .ck input,.panehead .rd input{accent-color:#5aa9e6;cursor:pointer;margin:0}
+.plot{flex:1 1 auto;min-height:0;display:flex}
+.plot>canvas{flex:1 1 auto;min-height:0;background:#181a1d;border:1px solid var(--line);border-radius:6px}
+.note{flex:0 0 auto;color:#9aa3ad;font-size:12px;line-height:1.45;white-space:pre-wrap}
+/* 2026-11-28：页面中间那块图（原 .split + #cvTrend）按要求删了 —— 概念100日走势页只剩列表，
+   图统一放右侧 #side（上=分时、下=日K）。#side 只在「涨停列表」和「概念100日走势」两页显示。 */
+#side.hide{display:none}
+
+/* ---------- 表格 ---------- */
+.tblwrap{flex:1 1 auto;overflow:auto;background:var(--bg2)}
+table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:12.5px}
+thead th{position:sticky;top:0;z-index:2;background:#1d2430;color:var(--dim);
+  text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap;cursor:pointer;user-select:none}
+thead th .ar{color:#5aa9e6;margin-left:3px}
+/* 行高恒定：低分辨率下长文本（概念/风格列）不再把行拉高、各行参差。
+   table-layout:fixed 是前提 —— 否则列宽由内容算，th.style.width 只是建议值。 */
+tbody td{padding:5px 8px;border-bottom:1px solid #212733;white-space:nowrap;vertical-align:middle;
+  height:28px;line-height:16px;box-sizing:border-box}
+tbody tr:nth-child(even){background:#171c24}
+tbody tr:hover{background:#222a38}
+tbody tr.sel{background:#2b4a63;outline:1px solid #47739b}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+td.ctr{text-align:center}
+td.up{color:var(--up)} td.down{color:var(--down)} td.dim{color:var(--dim)}
+td.mono{font-family:Consolas,monospace}
+/* 长文本列：一行装不下就省略号，**永不换行**（行高恒定）。
+   全文不丢：table.js 会把完整文本挂到 td.title 上（悬浮可见），
+   并用 titleOf 指定更完整的来源（概念列显示「最热概念」，悬浮给全部概念）。 */
+td.wrap{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:11.5px;color:#fff}
+.badge.S1{background:var(--s1)} .badge.S2{background:var(--s2);color:#20180b}
+.badge.S3{background:var(--s3);color:#08251a} .badge.S4{background:var(--s4);color:#07202c}
+.badge.S9{background:var(--s9)} .badge.S0{background:var(--s0);color:#aeb7c4}
+.sealed{color:var(--up)} .touch{color:#e5a13c} .fall{color:#c08a5a}
+/* 涨停列表整行按状态区分（用户 2026-11-28 要求：封死涨停 vs 后来炸板要一眼分开）。
+   写在斑马纹/hover 之后 → 同特异度下后者胜出；hover 与选中各自再补一条，层级才不乱：
+   斑马纹 < hover < 状态底色 < 状态 hover < 选中。左列 inset 色条是给色觉不便用户的第二通道。*/
+tbody tr.rk-sealed{background:#2b1618} tbody tr.rk-sealed:hover{background:#3a2022}
+tbody tr.rk-touch{background:#241f14}  tbody tr.rk-touch:hover{background:#312a1c}
+tbody tr.rk-fall{background:#141a22}   tbody tr.rk-fall:hover{background:#1d2632}
+tbody tr.rk-sealed td:first-child{box-shadow:inset 3px 0 0 var(--up)}
+tbody tr.rk-touch  td:first-child{box-shadow:inset 3px 0 0 #e5a13c}
+tbody tr.rk-fall   td:first-child{box-shadow:inset 3px 0 0 #6b7688}
+tbody tr.rk-fall .sealed{color:#c08a5a}
+tbody tr.sel{background:#2b4a63;outline:1px solid #47739b}
+.divmk{color:#e5a13c;font-weight:700}
+
+/* ---------- 右侧图表 ---------- */
+#side{flex:0 0 34%;min-width:330px;border-left:1px solid var(--line);display:flex;flex-direction:column;
+  background:var(--bg2)}
+.sidehead{display:flex;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+.sidehead #chartTitle{color:var(--fg);font-weight:600}
+.chartbox{flex:1 1 50%;min-height:0;padding:8px 10px}
+.chartbox canvas{background:#141821;border:1px solid var(--line);border-radius:6px}
+.sideinfo{padding:6px 10px;border-top:1px solid var(--line);font-size:12px;color:var(--dim);
+  max-height:22%;overflow:auto;white-space:normal;word-break:break-word;line-height:1.5}
+.dim{color:var(--dim)}
+
+/* ---------- 辨识度 ---------- */
+#identBox{flex:1 1 auto;overflow:auto;padding:10px}
+.card{background:var(--bg2);border:1px solid var(--line);border-radius:6px;margin:0 0 10px;padding:8px 10px}
+.card h4{margin:0 0 6px;font-size:13px;display:flex;gap:8px;align-items:center}
+.card .sub{color:var(--dim);font-weight:400;font-size:12px}
+.cand{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-top:1px dashed #262d3a}
+.cand .sc{font-weight:700;color:#5aa9e6;min-width:42px;text-align:right}
+.cand .dims{color:var(--dim);font-size:12px}
+.empty{color:var(--dim);padding:16px}
+
+#foot{flex:0 0 auto;display:flex;gap:12px;padding:5px 12px;border-top:1px solid var(--line);
+  background:var(--bg2);font-size:12px;color:var(--dim)}
+#foot #footLeft{color:var(--fg)}
