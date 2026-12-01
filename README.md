@@ -40,7 +40,8 @@ A 股「涨停板」盯盘终端，Go 实现。**只依赖通达信免费行情�
 | 平台 | 状态 |
 |---|---|
 | Windows x86_64 | ✅ 主用平台（控制台版 + 无窗口版 + 回滚口） |
-| macOS arm64 / x86_64 | ✅ 从 Windows 交叉编译并打包（Mach-O 架构、编译标签、zip 执行位都自证过）；⚠ **尚未在 macOS 真机运行过** |
+| macOS arm64（Apple Silicon） | ✅ 从 Windows 交叉编译并打包（Mach-O 架构、编译标签、zip 执行位都自证过），**已在 MacBook M4 上实际运行过** |
+| macOS x86_64（Intel） | 同一个包里另一颗二进制：编译与包结构自证过，**尚未在 Intel Mac 上实测** |
 | Windows ARM64 | 可编：`scripts/package.ps1 -WindowsArm64` |
 | Linux | 代码无 Linux 专属分支（MyGo 有 linux 后端），缺一次真机验证，故未打包 |
 
@@ -104,7 +105,7 @@ MyGo 界面的等价自检在 Go 里（`goapp/internal/uiapp/*_test.go`，用 he
 
 ## 已知限制（v0.1）
 
-- macOS 版未在真机运行过（只验到编译与包结构）；
+- macOS arm64 已在 MacBook M4 上运行过；**Intel（x86_64）那颗仍未在真机实测**（构建机是 Windows）；
 - 盘中逐笔命令对**当天**常返回 0 笔，故「开板」列盘中走 1 分钟分时下限口径，收盘后才用逐笔重建；
 - 免费行情的快照粒度不是毫秒级 tick；
 - `seal_minutes` 跨午的算法与 Python 版尚未统一（要两边同步改，没同步前不动）；
