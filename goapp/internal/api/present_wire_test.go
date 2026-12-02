@@ -418,17 +418,42 @@ func TestViewCellsOtherTables(t *testing.T) {
 	if got := wireApp().ViewCells(viewTableHot, []map[string]any{nil}); len(got) != 1 {
 		t.Errorf("nil 行必须占一个位子（前端按下标覆盖），得 %d", len(got))
 	}
-	// 走势表：吃 TrendView 映射出来的行
+	// 走势表：吃 TrendView 映射出来的行。
+	// 2026-12-02 起按**列 key** 取格子，不按绝对下标：中间插了一列「类型」，
+	// 下标断言会把「整列右移一格」读成"值错了"，那种红没有信息量。
 	tv := wireApp().TrendView(fixtureTrend())
 	rows := tv["rows"].([]map[string]any)
 	tr := wireApp().ViewCells(viewTableTrend, rows)
+	colsT := wireApp().ViewColumns(viewTableTrend)
+	cellOf := func(cells []map[string]any, key string) map[string]any {
+		for i, c := range colsT {
+			if c["key"] == key {
+				return cells[i]
+			}
+		}
+		t.Errorf("走势表没有 %q 这一列：%v", key, colsT)
+		return nil
+	}
 	t0 := tr[0]["cells"].([]map[string]any)
-	if t0[5]["text"] != "+12.50" || t0[10]["text"] != "上" || t0[11]["text"] != "108/974" || t0[12]["text"] != "10%" {
-		t.Errorf("走势表单元格 = %v %v %v %v", t0[5], t0[10], t0[11], t0[12])
+	if len(t0) != len(colsT) {
+		t.Fatalf("走势表单元格数 %d 与列数 %d 不符", len(t0), len(colsT))
+	}
+	for key, want := range map[string]string{
+		"name": "新能源车", "kind": "概念", "chg": "+12.50", "ma": "上", "br": "108/974", "bw": "10%",
+	} {
+		if cell := cellOf(t0, key); cell == nil || cell["text"] != want {
+			t.Errorf("走势表 %q 格 = %v，应为 %q", key, cell, want)
+		}
+	}
+	// 夹具行没有 kind 字段 → TrendRows 兜底按 concept 打类型，不能打成 "-" 或空。
+	if cell := cellOf(t0, "kind"); cell["title"] != "" && cell["title"] != "concept" {
+		t.Errorf("类型格的 title 不该带别的口径：%v", cell)
 	}
 	t2 := tr[2]["cells"].([]map[string]any)
-	if t2[11]["text"] != "-" || t2[12]["text"] != "-" || t2[10]["text"] != "-" {
-		t.Errorf("缺失字段应给 '-'：%v %v %v", t2[11], t2[12], t2[10])
+	for _, key := range []string{"ma", "br", "bw"} {
+		if cell := cellOf(t2, key); cell == nil || cell["text"] != "-" {
+			t.Errorf("缺失字段应给 '-'：%v", cell)
+		}
 	}
 }
 
@@ -468,14 +493,15 @@ func TestTrendGridSortAndHeatWire(t *testing.T) {
 
 	cells := wireApp().ViewCells(viewTableTrend, rows)[0]["cells"].([]map[string]any)
 	var tdCls, tdTxt string
-	for i, c := range cells {
-		if i == 8 { // 列顺序：name cnt src code rng chg c20 c5 **td** …
-			tdCls, tdTxt = str(c["class"]), str(c["text"])
+	for i, c := range wireApp().ViewColumns(viewTableTrend) {
+		// 2026-12-02 多了一列「类型」，**不能再按"第 8 列"认今日%**（按 key 找）。
+		if c["key"] == "td" {
+			tdCls, tdTxt = str(cells[i]["class"]), str(cells[i]["text"])
 		}
 	}
 	n, ok := present.Coerce(tdTxt)
 	if !ok {
-		t.Fatalf("第 8 列不是今日%%：%q class=%q", tdTxt, tdCls)
+		t.Fatalf("今日%%列不是数字：%q class=%q", tdTxt, tdCls)
 	}
 	want := "up"
 	if n < 0 {
@@ -525,10 +551,10 @@ func TestTrendView(t *testing.T) {
 	list := fixtureTrend()
 	got := wireApp().TrendView(list)
 	note, _ := got["note"].(string)
-	wantNote := "口径：通达信板块指数 880xxx 共 2 个（7709 在线K线 1 个：含当天那根、每根带板块涨/跌家数）；" +
-		"东财 BKxxxx（联网，是东财自己的概念口径）1 个。" +
-		"同名概念两家的成分股并不完全一致，表里的来源列就是当前用的那家。" +
-		"  另有 1 个概念走了降级/近似（7709 当日无数据或东财近似名）：短剧游戏。"
+	wantNote := "口径：通达信板块指数 880xxx（概念/风格）+ 881xxx（行业）共 2 个（7709 在线K线 1 个：含当天那根、每根带板块涨/跌家数）；" +
+		"东财 BKxxxx（联网，只对概念档有效，是东财自己的概念口径）1 个。" +
+		"同名板块两家的成分股并不完全一致，表里的来源列就是当前用的那家。" +
+		"  另有 1 个板块走了降级/近似（7709 当日无数据或东财近似名）：短剧游戏。"
 	if note != wantNote {
 		t.Errorf("note =\n%s\n应为\n%s", note, wantNote)
 	}
@@ -694,7 +720,8 @@ func TestViewColumnsShape(t *testing.T) {
 		key   string
 	}{
 		{viewTableRow, 17, "code"}, {viewTablePhase, 19, "concept"},
-		{viewTableHot, 3, "name"}, {viewTableTrend, 13, "name"}, {viewTableEvent, 7, "time"},
+		// 走势表 2026-12-02 从 13 列变 14 列：「概念」改名「板块」，后面紧跟一列「类型」。
+		{viewTableHot, 3, "name"}, {viewTableTrend, 14, "name"}, {viewTableEvent, 7, "time"},
 	} {
 		cols := wireApp().ViewColumns(tc.table)
 		if len(cols) != tc.n {
@@ -703,6 +730,14 @@ func TestViewColumnsShape(t *testing.T) {
 		}
 		if cols[0]["key"] != tc.key {
 			t.Errorf("%s 第一列 = %v，应为 %s", tc.table, cols[0]["key"], tc.key)
+		}
+		if tc.table == viewTableTrend {
+			if cols[0]["title"] != "板块" {
+				t.Errorf("走势表首列标题 = %v，应为「板块」（这页不再只有概念）", cols[0]["title"])
+			}
+			if cols[1]["key"] != "kind" || cols[1]["title"] != "类型" {
+				t.Errorf("走势表第二列 = %v/%v，应为 kind/类型", cols[1]["key"], cols[1]["title"])
+			}
 		}
 		for _, c := range cols {
 			for _, k := range []string{"key", "title", "w", "align", "cls", "num", "sem", "title_of", "dec", "sortable"} {

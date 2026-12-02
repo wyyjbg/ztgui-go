@@ -29,10 +29,10 @@ const (
 	TrendBusy         = "板块日K取数中…"
 	TrendBusyAgain    = "取数中…"
 	BlockMinBusyText  = "正在取板块分时（7709，每板块 1 个请求）…"
-	TrendNoHotCopy    = "概念日K：还没有热度榜数据（等一轮行情或切到复盘）"
-	TrendNoBarsCopy   = "还没有该概念的日K（点「重新取数」）"
+	TrendNoHotCopy    = "板块日K：还没有热度榜数据（等一轮行情或切到复盘）"
+	TrendNoBarsCopy   = "还没有该板块的日K（点「重新取数」）"
 	MinuteNoDataCopy  = "该日无分时数据"
-	MinuteConceptCopy = "概念指数没有分时，看下面的日K"
+	MinuteConceptCopy = "板块指数没有分时，看下面的日K"
 	MinutePickCopy    = "选中一行看分时"
 	ChartPickCopy     = "选中一行看分时 / 日K"
 	TopMoversCopy     = "当前非交易时段/尚未扫到涨停，显示本轮涨幅前 30（点“启动”开始盯盘）"
@@ -299,9 +299,25 @@ func CurveNoteText(p Row, pts []CurvePoint) string {
 		"  ‖  分子按逐笔「价格在涨停价上」统计，炸板未回封的个股段尾截到 14:56（避开收盘集合竞价），故末点与列表晋级率一致"
 }
 
-// ---------------- 概念100日走势 ----------------
+// ---------------- 板块热度（concept / style / industry 三档） ----------------
 
-// TrendRows = app.js `trendRows`：BlockTrend 的原始行 → 走势表 13 列。
+// HotKindNote 热度页页内口径小字（按当前档给）。三档放同一张表里最容易犯的错是
+// 拿行业的只数去和概念的只数比：行业是**一对一**（每股只挂一个行业，各组相加=当日封板只数），
+// 概念/风格是**多对多**（一只票会算进多个板块，相加会远超封板只数）。
+// Wails 口 app.js 里有同一份文案的副本，由 frontend_check.mjs 对账（两边必须逐字一致）。
+func HotKindNote(kind string) string {
+	switch kind {
+	case "industry":
+		return "行业互斥：同一只股票只归一个行业，各组相加=当日封板只数；与概念/风格榜不可横比"
+	case "concept", "style":
+		return "板块可重叠：一只涨停股会同时算进多个板块，各组相加会超过当日封板只数"
+	}
+	return ""
+}
+
+// ---------------- 板块走势 ----------------
+
+// TrendRows = app.js `trendRows`：BlockTrend 的原始行 → 走势表 14 列。
 // （注意：这是显示层映射，不是后端字段改名；BlockTrend 的 wire 结构不动。）
 func TrendRows(list []Row) []Row {
 	out := make([]Row, 0, len(list))
@@ -328,7 +344,21 @@ func TrendRows(list []Row) []Row {
 		if Has(s, "range") {
 			rng = Str(Get(s, "range"))
 		}
+		// 身份键：合并三档后 name 可能不唯一（三级口径下现场同名：聚氨酯/跨境电商/燃料电池；
+		// 行业改二级后实测同名 0 个（269/161/128 三份名单求交），但键照旧带 kind——名字来自外部文件）。
+		// 后端每行都带 key（api.TrendRowKey）；这里兜一层是为了旧夹具/手工喂进来的行也能落地，
+		// 缺 kind 就按概念档算（与 trend.BlockKline 的默认一致）。
+		kind := Str(Get(r, "kind"))
+		if kind == "" {
+			kind = "concept"
+		}
+		key := Str(Get(r, "key"))
+		if key == "" {
+			key = kind + "|" + Str(Get(r, "name"))
+		}
 		out = append(out, Row{
+			"key":  key,
+			"kind": kind,
 			"name": Str(Get(r, "name")),
 			"cnt":  r["cnt"],
 			"src":  r["src"],
@@ -347,7 +377,9 @@ func TrendRows(list []Row) []Row {
 	return out
 }
 
-// TrendNoteText = app.js `trendNoteText`：走势页的口径说明（含降级/近似那几个概念名）。
+// TrendNoteText = app.js `trendNoteText`：板块走势页的口径说明（含降级/近似那几档）。
+// 2026-12-02：这一页不再只有概念，指数码从「880xxx 一种」变成「概念/风格 880xxx + 行业 881xxx」，
+// 而东财那条退路只对概念有效 —— 说明文案必须说实话，否则风格/行业行缺失会让人以为坏了。
 func TrendNoteText(list []Row) string {
 	var n709, ntdx int
 	var stale []string
@@ -364,13 +396,13 @@ func TrendNoteText(list []Row) string {
 	}
 	nem := len(list) - ntdx
 	// 2026-11-28 取数清理：只有在线两档（7709 / 东财），不再有「本机 vipdoc」这一档
-	base := fmt.Sprintf("口径：通达信板块指数 880xxx 共 %d 个（7709 在线K线 %d 个：含当天那根、每根带板块涨/跌家数）；东财 BKxxxx（联网，是东财自己的概念口径）%d 个。同名概念两家的成分股并不完全一致，表里的来源列就是当前用的那家。", ntdx, n709, nem)
+	base := fmt.Sprintf("口径：通达信板块指数 880xxx（概念/风格）+ 881xxx（行业）共 %d 个（7709 在线K线 %d 个：含当天那根、每根带板块涨/跌家数）；东财 BKxxxx（联网，只对概念档有效，是东财自己的概念口径）%d 个。同名板块两家的成分股并不完全一致，表里的来源列就是当前用的那家。", ntdx, n709, nem)
 	if len(stale) > 0 {
 		more := ""
 		if len(stale) > 8 {
 			more = "…"
 		}
-		base += fmt.Sprintf("  另有 %d 个概念走了降级/近似（7709 当日无数据或东财近似名）：%s%s。",
+		base += fmt.Sprintf("  另有 %d 个板块走了降级/近似（7709 当日无数据或东财近似名）：%s%s。",
 			len(stale), strings.Join(stale[:min(8, len(stale))], "、"), more)
 	}
 	return base
@@ -471,9 +503,11 @@ func ChartTitleStock(code, name, minuteDate string) string {
 	return who
 }
 
-// ChartTitleTrend 走势页标题：'概念指数 880552 概念名'。
+// ChartTitleTrend 板块走势页标题：'板块指数 880552 板块名'。
+// 2026-12-02 这一页三类板块共用，指数码可能是 880xxx（概念/风格）或 881xxx（行业），
+// 「概念指数」这个说法不再对。
 func ChartTitleTrend(index, sel string) string {
-	return "概念指数 " + orStr(anyStr(index), "") + " " + orStr(anyStr(sel), "")
+	return "板块指数 " + orStr(anyStr(index), "") + " " + orStr(anyStr(sel), "")
 }
 
 func anyStr(s string) any { return s }
@@ -676,7 +710,7 @@ func PlaceholderRows(list []Row) []Row {
 
 // TrendDoneLog / BlockMinuteLog：取数完成后的两条日志（文案与 Python 侧对齐）。
 func TrendDoneLog(n, days int, src string, online bool) string {
-	return fmt.Sprintf("板块日K完成：%d 个概念（%d 日，源=%s，联网补=%s）", n, days, src, boolJS(online))
+	return fmt.Sprintf("板块日K完成：%d 个板块（%d 日，源=%s，联网补=%s）", n, days, src, boolJS(online))
 }
 
 func BlockMinuteLog(ok, total int, date int) string {

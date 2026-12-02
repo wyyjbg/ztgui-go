@@ -27,7 +27,7 @@
 //        b. 真机上连续若干交易日（建议 ≥10 个）日志页没出现 `[口径]` 报警
 //           （列定义 / 热度指纹 / 占位行不一致都会打），`wireCall` 的 1.2s 超时命中数为 0；
 //        c. 先改测试：frontend_check.mjs 里**直接调 JS 副本**的那批断言（状态文案 5 条、
-//           promo 摘要与读数、trend 表 13 列、`__ztPanes` 各纯函数）换成「夹具 out 的期望值」，
+//           promo 摘要与读数、trend 表 14 列、`__ztPanes` 各纯函数）换成「夹具 out 的期望值」，
 //           并把本脚本的 A 层从「两边互相」改成「只对 Go 的 out 断言」——
 //           否则删副本那一刻这套自检自己先红。
 //      删的方式：把 `wireCells/showSideInfo/renderStatus/renderIdentity/…` 里
@@ -174,6 +174,7 @@ const TIMERS = [];
   const RADIOS = {};
   const radio = (g, v, on) => { const e = new El('input'); e.value = v; e.checked = !!on; (RADIOS[g] = RADIOS[g] || []).push(e); return e; };
   radio('hotKind', 'concept', true); radio('hotKind', 'style', false);
+  radio('hotKind', 'industry', false);   // 三档单选：少一档 app.js 的 onEach 就拿不到 industry
   radio('trDays', '100', true);
   radio('trSrc', 'auto', true);
   const CHECKED = { curveZt: true, trOnline: true, curveSmall: false, trOverlay: false };
@@ -187,7 +188,7 @@ const TIMERS = [];
   ['#status', '#rowsMeta', '#footLeft', '#footRight', '#phaseMeta', '#identBox', '#logBox',
     '#chartTitle', '#chartMeta', '#sideInfo', '#cvMinute', '#cvDay', '#cvPromo', '#side',
     '#tblRows', '#tblPhase', '#tblEvents', '#tblHot', '#tblTrend', '#promoLbl', '#promoNote',
-    '#curveSmall', '#curveZt', '#curveNote', '#trendNote', '#trBusy', '#btnStart', '#btnStop',
+    '#curveSmall', '#curveZt', '#curveNote', '#trendNote', '#hotNote', '#trBusy', '#btnStart', '#btnStop',
     '#mode', '#btnCycle', '#cycleDays', '#btnCharts', '#filter', '#btnCsv', '#trOnline',
     '#trOverlay', '#btnTrend', '#cvTemp'].forEach(s => reg(s));
   globalThis.document = {
@@ -238,7 +239,9 @@ stub('ChartMinute', () => ({ points: [] }));
 stub('ChartDay', () => ({ bars: [] }));
 stub('Promotion', () => IN.promo);
 stub('PromoCurve', () => ({ points: IN.curve }));
-stub('HotBlocks', kind => (kind === 'style' ? [] : IN.hot));
+// 三档分开给：夹具里只有一份榜（IN.hot，按概念档喂），style/industry 给空表；
+// 未知 kind 也给空表 —— 后端 App.HotBlocks 就是这么回的（不再「非 style 即 concept」顶成概念榜）。
+stub('HotBlocks', kind => (kind === 'concept' ? IN.hot : []));
 stub('BlockTrend', () => IN.trend);
 stub('BlockMinute', () => null);
 // —— P2b 的九个口径绑定：直接把 Go 跑出来的那一份回给前端 ——
@@ -297,13 +300,17 @@ cmpRows('hot', IN.hot.map(r => P.ztRowDesc('hot', r)), OUT.view_cells.hot);
 const jsTrend = P.trendRows(IN.trend);
 cmpRows('trend', jsTrend.map(r => P.ztRowDesc('trend', r)), OUT.view_cells.trend);
 cmpRows('event', P.eventRowsLocal(IN.event).map(r => P.ztRowDesc('event', r)), OUT.view_cells.event);
-// 3.2 trend 的行映射本身（13 列）
+// 3.2 trend 的行映射本身（14 列，2026-12-02 加「类型」列；行主键换成 key=kind|name）
 let tb = [];
 (OUT.trend_view.rows || []).forEach((r, i) => {
   const keys = P.ZT_TABLES.trend.cols.map(c => c.k);
   keys.forEach(k => { if (S(r[k]) !== S(jsTrend[i] && jsTrend[i][k])) tb.push((i || 0) + '.' + k + ' JS=' + S(jsTrend[i] && jsTrend[i][k]) + ' Go=' + S(r[k])); });
 });
-ok('TrendView.rows vs trendRows()（13 列 × ' + jsTrend.length + ' 行）', tb.length === 0, tb.slice(0, 6).join('\n        '));
+ok('TrendView.rows vs trendRows()（14 列 × ' + jsTrend.length + ' 行）', tb.length === 0, tb.slice(0, 6).join('\n        '));
+// 行主键：合并三档后 name 不唯一，key 必须是 kind|name（两边同一种拼法）
+eq('TrendView.rows 的 key/kind（主键 kind|name + 类型列口径码）',
+  jsTrend.map(r => S(r.key) + '=' + S(r.kind)).join(','),
+  (OUT.trend_view.rows || []).map(r => S(r.key) + '=' + S(r.kind)).join(','));
 // 3.3 句子
 eq('PromoText.summary vs promoSummaryText', P.promoSummaryText(IN.promo), OUT.promo_text.summary);
 eq('PromoText.note vs promoNoteText', P.promoNoteText(IN.promo), OUT.promo_text.note);

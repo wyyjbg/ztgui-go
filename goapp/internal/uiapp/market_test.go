@@ -102,21 +102,28 @@ func TestPlanTakesChartsWithRowMarket(t *testing.T) {
 	}
 }
 
-// TestTrendPlanChartsFollowTheConcept 钉 2026-12-01 那个现场：「概念100日走势」页右侧那张日K
-// 跟选中的概念不联通。根因是一处键名——走势行的指数代码在契约里叫 **`code`**
-// （present.TrendColumns 那 13 列：Key "code" / Title 指数；行上没有 `index` 这个键），
+// TestTrendPlanChartsFollowTheBlock 钉 2026-12-01 那个现场：「板块走势」页右侧那张日K
+// 跟选中的板块不联通。根因是一处键名——走势行的指数代码在契约里叫 **`code`**
+// （present.TrendColumns 那 14 列：Key "code" / Title 指数；行上没有 `index` 这个键），
 // 而 buildPlan 读的是 `row["index"]` ⇒ 每行都算出空代码 ⇒ `p.chartDay` 恒假 ⇒
-// 日K 一次都没为选中的概念请求过（界面只能显示「没有日K」或上一行留下的旧图）。
-func TestTrendPlanChartsFollowTheConcept(t *testing.T) {
+// 日K 一次都没为选中的板块请求过（界面只能显示「没有日K」或上一行留下的旧图）。
+//
+// 2026-12-02 这一页三类板块混排，顺带钉两件事：
+//   - 行业行（881xxx）与风格行（880xxx）也要能把两张图带起来，并把 `kind` 交给分时绑定
+//     （`BlockMinute(name, date, kind)`），否则同名跨档（聚氨酯）会顶包；
+//   - 选中身份是 `key`（`类型|板块名`）：两行同名不同档，选第二行必须让图表重取。
+func TestTrendPlanChartsFollowTheBlock(t *testing.T) {
 	m := newModel(nil, nil)
 	if !m.setTabByName(tabTrend) {
 		t.Fatalf("切不到 %q 页（tabsOn=%v）", tabTrend, m.tabsOn)
 	}
 	m.trendGrid.SetAll([]map[string]any{
-		{"name": "芯片", "cnt": 12, "src": "通达信", "code": "880492"},
-		{"name": "某东财概念", "cnt": 3, "src": "东财", "code": ""},
+		{"key": "concept|芯片", "kind": "concept", "name": "芯片", "cnt": 12, "src": "通达信", "code": "880492"},
+		{"key": "industry|稀土", "kind": "industry", "name": "稀土", "cnt": 4, "src": "通达信", "code": "881083"},
+		{"key": "style|某风格", "kind": "style", "name": "某风格", "cnt": 2, "src": "通达信", "code": "880771"},
+		{"key": "concept|某东财概念", "kind": "concept", "name": "某东财概念", "cnt": 3, "src": "东财", "code": ""},
 	})
-	m.trendGrid.Select("芯片")
+	m.trendGrid.Select("concept|芯片")
 
 	// 先坐实契约：行上确实没有 index 这个键（旧写法读的就是它）。
 	if got := present.Str(m.trendGrid.Selected()["index"]); got != "" {
@@ -124,19 +131,55 @@ func TestTrendPlanChartsFollowTheConcept(t *testing.T) {
 	}
 
 	p := m.buildPlan(time.Now())
-	if p.chartKind != "block" || p.chartBlock != "芯片" {
-		t.Fatalf("这一拍没安排板块图表（kind=%q block=%q）", p.chartKind, p.chartBlock)
+	if p.chartKind != "block" || p.chartBlock != "芯片" || p.chartBlockKind != "concept" {
+		t.Fatalf("这一拍没安排板块图表（kind=%q block=%q 档=%q）", p.chartKind, p.chartBlock, p.chartBlockKind)
 	}
 	if !p.chartDay || p.chartIdx != "880492" {
-		t.Errorf("日K 没跟着选中的概念走：chartDay=%v 指数代码=%q，要 880492", p.chartDay, p.chartIdx)
+		t.Errorf("日K 没跟着选中的板块走：chartDay=%v 指数代码=%q，要 880492", p.chartDay, p.chartIdx)
 	}
 	if p.chartBars != m.trendDays {
 		t.Errorf("根数要跟着页上那个「回看」下拉（%d），得 %d", m.trendDays, p.chartBars)
 	}
 
+	// 行业行：指数码是 881xxx（2026-12-02 实测 7709 market=1 上日K 与 240 点分时都有），
+	// 走的是与概念同一条图表路，只是 kind 要换成 industry 才能查到码。
+	m.trendGrid.Select("industry|稀土")
+	pHy := m.buildPlan(time.Now())
+	if !pHy.chartDay || pHy.chartIdx != "881083" || pHy.chartBlockKind != "industry" {
+		t.Errorf("行业行没把图表带起来：chartDay=%v idx=%q 档=%q", pHy.chartDay, pHy.chartIdx, pHy.chartBlockKind)
+	}
+	// 风格行同理（880xxx 但要去 Blocks["FG"] 查）。
+	m.trendGrid.Select("style|某风格")
+	pSt := m.buildPlan(time.Now())
+	if pSt.chartIdx != "880771" || pSt.chartBlockKind != "style" {
+		t.Errorf("风格行没把图表带起来：idx=%q 档=%q", pSt.chartIdx, pSt.chartBlockKind)
+	}
+	// 同名跨档：选中的还是「聚氨酯」这个名字，但档换了 ⇒ 身份换了 ⇒ 必须重取，
+	// 不能因为 name 相同就以为没换行（那是另一种「K线没和品种联通」）。
+	// 两个码都是现场真码：概念聚氨酯 880587（infoharbor GN 段）、行业聚氨酯 881035（tdxzs3 的 881 行，三级那一层）。
+	m.trendGrid.SetAll([]map[string]any{
+		{"key": "concept|聚氨酯", "kind": "concept", "name": "聚氨酯", "code": "880587"},
+		{"key": "industry|聚氨酯", "kind": "industry", "name": "聚氨酯", "code": "881035"},
+	})
+	m.trendGrid.Select("concept|聚氨酯")
+	pa := m.buildPlan(time.Now())
+	m.trendGrid.Select("industry|聚氨酯")
+	pb := m.buildPlan(time.Now())
+	if pb.chartIdx != "881035" || pb.chartBlockKind != "industry" {
+		t.Errorf("同名跨档切换后图表还停在上一档：idx=%q 档=%q", pb.chartIdx, pb.chartBlockKind)
+	}
+	if !pb.chartDay || pa.chartIdx == pb.chartIdx {
+		t.Errorf("换档必须重取日K（pa=%q pb=%q chartDay=%v）", pa.chartIdx, pb.chartIdx, pb.chartDay)
+	}
+
 	// 换到没有指数代码的那一行（来源东财）：**不请求**，但必须清掉上一行的日K，
 	// 并把原因交给空态那句话 —— 拿着「芯片」的蜡烛图冒充「某东财概念」是最坏的一种错。
-	m.trendGrid.Select("某东财概念")
+	// （上面为了测同名跨档重写过这张表，这里把这一行放回来再选。）
+	m.trendGrid.SetAll([]map[string]any{
+		{"key": "concept|芯片", "kind": "concept", "name": "芯片", "code": "880492"},
+		{"key": "concept|某东财概念", "kind": "concept", "name": "某东财概念", "cnt": 3, "src": "东财", "code": ""},
+	})
+	m.trendGrid.Select("concept|某东财概念")
 	p2 := m.buildPlan(time.Now())
 	if p2.chartDay {
 		t.Errorf("这一行没有指数代码，不该安排日K 请求")

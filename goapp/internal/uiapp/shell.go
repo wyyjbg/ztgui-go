@@ -291,10 +291,12 @@ func (u *uiRuntime) fetchRound() {
 		}
 	case "block":
 		if p.chartMin {
-			minute = u.shell.App.BlockMinute(p.chartBlock, 0)
+			// kind 决定去概念/风格/行业哪张表找指数码（880xxx / 880xxx / 881xxx）：
+			// 只按名字取的话，「聚氨酯」这类同名行业行会拿到概念档那份分时。
+			minute = u.shell.App.BlockMinute(p.chartBlock, 0, p.chartBlockKind)
 			if minute == nil {
-				// 取不到是常态（非 880xxx / 站点不给分时）：打成日志，别在界面上留个空白当谜。
-				log.Printf("板块分时取不到：%s", p.chartBlock)
+				// 取不到是常态（那 3 个没有指数码的风格板块、站点不给分时）：打成日志，别在界面上留个空白当谜。
+				log.Printf("板块分时取不到：kind=%s %s", present.KindLabel(p.chartBlockKind), p.chartBlock)
 			}
 		}
 		if p.chartDay {
@@ -319,8 +321,20 @@ func (u *uiRuntime) fetchRound() {
 			m.promoTx = u.presentPromoText(promo, curve)
 		}
 		if hot != nil {
-			for kind, list := range hot {
-				m.hotGrid.SetAll(list)
+			// 按**请求顺序**落地，不用 map 遍历序：`hotKindFetched` 取最后一档的话，
+			// 一次计划里有几档时就可能记下没显示的那档，下一拍看起来「档位没变」又不重取。
+			for _, kind := range hotKinds {
+				list, ok := hot[kind]
+				if !ok {
+					continue
+				}
+				m.hotByKind[kind] = list
+				if kind == m.hotKind {
+					m.hotGrid.SetAll(list)
+					// 落地自证（照周期快照那条的写法），只打**当前显示这一档**：
+					// 三档每 60 秒各打一行会把日志页刷爆，而现场要看的正是屏上那档。
+					log.Printf("热度榜落地：档=%s %d 行", present.KindLabel(kind), len(list))
+				}
 				m.hotAt, m.hotKindFetched = now, kind
 			}
 		}
@@ -465,11 +479,15 @@ func (u *uiRuntime) requestRefresh() {
 
 // 页签名与顺序**照旧界面**（index.html:44-52：rows→promo→heat→trend→phase→ident→temp→events→logs）。
 // 换 UI 不许顺手改标签：现场认的是这几个字，而且截图 A/B 要能逐页对上。
+// 例外：2026-12-02 用户明确要求「概念100日走势」改名「板块走势」——那一页不再只有概念，
+// 而是概念/风格/行业三类板块按涨幅排在一起。改名只动**显示文字**：`data-tab="trend"`、
+// 表名 `trend`、CSV 名 `zt_trend*.csv`、`--ui-tab` 的匹配方式都不动（旧标签仍会在
+// 页签表里消失，这条由 TestTabLabelsAreThePublishedOnes 钉住）。
 const (
 	tabRow    = "涨停列表"
 	tabPromo  = "晋级率曲线"
 	tabHot    = "板块热度"
-	tabTrend  = "概念100日走势"
+	tabTrend  = "板块走势"
 	tabPhase  = "周期相位"
 	tabIdent  = "辨识度·信号"
 	tabTemp   = "情绪温度"

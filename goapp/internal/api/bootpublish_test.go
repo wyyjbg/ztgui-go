@@ -49,11 +49,28 @@ func TestBootPublishWorksWithEmptyState(t *testing.T) {
 	if c[0].T != "09:30" || c[241].T != "15:00" {
 		t.Errorf("骨架栅格不对：首=%q 末=%q", c[0].T, c[241].T)
 	}
-	for _, name := range []string{"concept", "style"} {
-		hot := s.HotBlocks(name)
+	// 三档热度榜（2026-12-02 起快照一次算 concept/style/industry 三份）在空态下都得是**空表**：
+	// 少了哪一档，界面就是「这一页永远空白」，而启动预发布那一下最容易漏（当日还没有行）。
+	for _, kind := range hotKinds {
+		hot := s.HotBlocks(kind)
 		if len(hot) != 0 {
-			t.Errorf("空状态下 %s 热度榜应为空表，得 %d 行", name, len(hot))
+			t.Errorf("空状态下 %s 热度榜应为空表，得 %d 行", kind, len(hot))
 		}
+	}
+	// 而且这一轮快照必须**三档都发了**（当日没行 ⇒ 三份都是空表，但键必须在）。
+	// 注意不能拿 `hotSnapRows(kind) != nil` 来判：空表读回来也是 nil，分不清
+	// 「发过、只是空的」与「压根没发」——后者在循环跑起来后会让绑定退回就地算 Engine（并发读）。
+	if kinds := hotSnapKindSet(); len(kinds) != len(hotKinds) {
+		t.Errorf("启动预发布的快照里只有 %v，要三档齐全 %v", kinds, hotKinds)
+	} else {
+		for _, kind := range hotKinds {
+			if !hasKind(kinds, kind) {
+				t.Errorf("启动预发布的快照里缺 %s 这一档：%v", kind, kinds)
+			}
+		}
+	}
+	if nn := hotSnapNames(); len(nn) != 0 {
+		t.Errorf("空态下走势名单应为空，得 %d 项", len(nn))
 	}
 }
 

@@ -580,6 +580,7 @@ func TestCurveNoteText(t *testing.T) {
 func TestTrendView(t *testing.T) {
 	raw := []Row{{
 		"name": "算力", "cnt": 5, "src": "通达信880552", "code": "880552",
+		"kind": "concept", "key": "concept|算力",
 		"s": map[string]any{
 			"up_today": 12, "down_today": 3, "breadth20": 66.6, "above_ma20": true,
 			"range": "20260601-20261130", "chg": 5.432, "chg20": -1.234,
@@ -597,10 +598,19 @@ func TestTrendView(t *testing.T) {
 		"br": "12/3", "bw": "67%", "ma": "上", "rng": "20260601-20261130",
 		"chg": "+5.43", "c20": "-1.23", "c5": "+0.00", // null → Number(null)=0，JS 就这么显示
 		"td": "+0.50", "hi": "-3.14",
+		"kind": "concept", "key": "concept|算力",
 	} {
 		if got := Str(r0[k]); got != wa {
 			t.Errorf("trend %s = %q, 应为 %q", k, got, wa)
 		}
+	}
+	// 没有 kind/key 的行（旧夹具、手工喂进来的行）必须自己兜出身份，并且兜成**概念档**
+	// ——与 trend.BlockKline 的默认一致；兜不出来就会和另一档的同名行互相顶掉。
+	if got := Str(rows[1]["kind"]); got != "concept" {
+		t.Errorf("缺 kind 时应兜成 concept，得 %q", got)
+	}
+	if got := Str(rows[1]["key"]); got != "concept|空 s 的行" {
+		t.Errorf("缺 key 时应拼成 kind|name，得 %q", got)
 	}
 	r1 := rows[1]
 	if got := Str(r1["br"]); got != "-" {
@@ -610,14 +620,20 @@ func TestTrendView(t *testing.T) {
 		t.Errorf("缺 s 时 ma 应为 '-'，得 %q", got)
 	}
 
+	// 同名跨档必须留成两行两个 key（三级口径下的现场同名：聚氨酯/跨境电商/燃料电池）。
+	dup := TrendRows([]Row{{"name": "聚氨酯", "cnt": 2, "kind": "concept"}, {"name": "聚氨酯", "cnt": 1, "kind": "industry"}})
+	if dup[0]["key"] == dup[1]["key"] {
+		t.Errorf("同名跨档的两行 key 撞了（都是 %v）：Grid 用 map[key] 存行会顶掉一行", dup[0]["key"])
+	}
+
 	note := TrendNoteText([]Row{
 		{"name": "算力", "src": "通达信880552", "via": "7709"},
 		{"name": "机器人", "src": "通达信880923", "via": "7709", "note": "东财近似名"},
 		{"name": "光伏", "src": "东财BK1031", "note": "降级"},
 		{"name": "消费电子", "src": "东财BK1032"},
 	})
-	wantNote := "口径：通达信板块指数 880xxx 共 2 个（7709 在线K线 2 个：含当天那根、每根带板块涨/跌家数）；东财 BKxxxx（联网，是东财自己的概念口径）2 个。同名概念两家的成分股并不完全一致，表里的来源列就是当前用的那家。" +
-		"  另有 2 个概念走了降级/近似（7709 当日无数据或东财近似名）：机器人、光伏。"
+	wantNote := "口径：通达信板块指数 880xxx（概念/风格）+ 881xxx（行业）共 2 个（7709 在线K线 2 个：含当天那根、每根带板块涨/跌家数）；东财 BKxxxx（联网，只对概念档有效，是东财自己的概念口径）2 个。同名板块两家的成分股并不完全一致，表里的来源列就是当前用的那家。" +
+		"  另有 2 个板块走了降级/近似（7709 当日无数据或东财近似名）：机器人、光伏。"
 	if note != wantNote {
 		t.Errorf("走势口径：\n得  %s\n应为 %s", note, wantNote)
 	}
@@ -627,14 +643,41 @@ func TestTrendView(t *testing.T) {
 	if got := TrendHotKey(nil); got != "" {
 		t.Errorf("空热度榜应为空串，得 %q", got)
 	}
-	if got := TrendDoneLog(12, 100, "auto", true); got != "板块日K完成：12 个概念（100 日，源=auto，联网补=true）" {
+	if got := TrendDoneLog(12, 100, "auto", true); got != "板块日K完成：12 个板块（100 日，源=auto，联网补=true）" {
 		t.Errorf("TrendDoneLog = %q", got)
 	}
 	if got := BlockMinuteLog(9, 12, 20261130); got != "板块分时完成：9/12（7709 0x0fb4，date=20261130）" {
 		t.Errorf("BlockMinuteLog = %q", got)
 	}
-	if got := ChartTitleTrend("880552", "算力"); got != "概念指数 880552 算力" {
+	if got := ChartTitleTrend("880552", "算力"); got != "板块指数 880552 算力" {
 		t.Errorf("ChartTitleTrend = %q", got)
+	}
+}
+
+// TestHotKindNote 热度页页内口径小字：三档放同一张表，最容易犯的错是拿行业的只数
+// 去和概念的只数比（行业一对一、概念/风格多对多）。Wails 口 app.js 有同一份文案的副本。
+func TestHotKindNote(t *testing.T) {
+	for kind, want := range map[string]string{
+		"industry": "行业互斥：同一只股票只归一个行业，各组相加=当日封板只数；与概念/风格榜不可横比",
+		"concept":  "板块可重叠：一只涨停股会同时算进多个板块，各组相加会超过当日封板只数",
+		"style":    "板块可重叠：一只涨停股会同时算进多个板块，各组相加会超过当日封板只数",
+		"nope":     "",
+	} {
+		if got := HotKindNote(kind); got != want {
+			t.Errorf("HotKindNote(%q)=%q，应为 %q", kind, got, want)
+		}
+	}
+}
+
+// TestKindLabel 类型列的显示文案（走势表新增的「类型」列吃 Sem="kind"）。
+// 未知码原样显示至少说实话；空给 '-'（这一列没值不代表没类型，别画成空白让人以为坏了）。
+func TestKindLabel(t *testing.T) {
+	for code, want := range map[string]string{
+		"concept": "概念", "style": "风格", "industry": "行业", "": "-", "别的": "别的",
+	} {
+		if got := KindLabel(code); got != want {
+			t.Errorf("KindLabel(%q)=%q，应为 %q", code, got, want)
+		}
 	}
 }
 
@@ -909,7 +952,7 @@ func TestColumnSetsAreStable(t *testing.T) {
 		"hot":   HotColumns(),
 		"trend": TrendColumns(),
 	} {
-		want := map[string]int{"row": 17, "phase": 19, "event": 7, "hot": 3, "trend": 13}[name]
+		want := map[string]int{"row": 17, "phase": 19, "event": 7, "hot": 3, "trend": 14}[name] // trend 14：2026-12-02 加「类型」列
 		if len(cols) != want {
 			t.Errorf("%s 列数 = %d, 应为 %d", name, len(cols), want)
 		}
@@ -924,6 +967,15 @@ func TestColumnSetsAreStable(t *testing.T) {
 	}
 	if b, err := json.Marshal(RowColumns()); err != nil || len(b) < 100 {
 		t.Errorf("列定义要能 JSON 化给前端复用：%v", err)
+	}
+	// 2026-12-02：页签从「概念100日走势」改名「板块走势」+ 三类混排，表头前两列钉死。
+	// 列名再写「概念」就是谎话（这一页有风格和行业），而没有「类型」列，用户根本分不出
+	// 一个 880xxx 是概念还是风格、881xxx 是哪级行业。
+	if tc := TrendColumns(); tc[0].Title != "板块" || tc[1].Key != "kind" || tc[1].Title != "类型" || tc[1].Sem != "kind" {
+		t.Errorf("走势表前两列应为「板块」+「类型」(Sem=kind)，实得 %+v / %+v", tc[0], tc[1])
+	}
+	if hc := HotColumns(); hc[0].Title != "板块" {
+		t.Errorf("热度表首列应为「板块」（概念/风格/行业三档共用一份列定义），实得 %q", hc[0].Title)
 	}
 }
 

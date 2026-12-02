@@ -128,7 +128,7 @@ clist 只覆盖涨幅榜前 800 只，实测 476 行里 124 行没值（Go 是 '
 |---|---|---|
 | `rows:delta` | 每轮（五档扫描约 1~5 秒） | `{"seq":123,"ts":"14:56:03","upsert":[Row…],"remove":["000001"],"order":["code",…]}` |
 | `rows:full` | 首次连接 / 前端请求 | `{"seq":123,"ts":"…","rows":[Row…]}` |
-| `status` | 每轮 | `{"running":true,"mode":"full","scan_ms":980,"codes":5573,"rows":37,"site":"116.128.203.70:7709","date":20261113,"trading":true,"cycle_at":"14:55:01","err":""}` |
+| `status` | 每轮 | `{"running":true,"mode":"full","scan_ms":980,"codes":5573,"rows":37,"site":"116.128.203.70:7709","date":20261113,"trading":true,"cycle_at":"14:55:01","err":"","settled":true,"cand_ok":true}`（`settled`=本轮吃的是不是定盘那份；**`cand_ok`（2026-12-02 只增键）=当日有没有过一次覆盖到位的全市场候选扫描**，false 就意味着表里的行数是残缺的、下一轮会重试） |
 | `cycle:snapshot` | 每 5 分钟 / 手动 | 见 §3 |
 | `chart:minute` / `chart:day` | 按需（请求-返回，不广播） | 见 §4 |
 | `log:line` | 即时 | `{"ts":"14:56:03","level":"info","text":"…"}`（`level`: info/warn/err） |
@@ -209,7 +209,8 @@ clist 只覆盖涨幅榜前 800 只，实测 476 行里 124 行没值（Go 是 '
 - `ChartMinute(market int, code string, date int)` → `{"key":"1:600519","mode":"minute","points":[{"t":"09:31","p":1439.0,"v":12},…]}`
 - `ChartDay(market int, code string, count int)` → `{"key":"…","mode":"day","bars":[{"d":20261113,"o":…,"h":…,"l":…,"c":…,"v":…,"a":…,"up":…,"down":…},…]}`
 
-### 4.1 晋级率 / 板块热度 / 概念100日走势（**字段与 Python 逐键一致，不许自创口径**）
+### 4.1 晋级率 / 板块热度（三档） / 板块走势（**字段与 Python 逐键一致，不许自创口径**；
+行业档与走势页三类化是 Go 侧新增维度，登记在 `docs/GO_迁移结果.md`）
 
 金标准夹具：`testdata/golden/promo_20261113.json`（由 `tools\gen_go_golden_promo.py` 直接从 Python 本体导出）。
 
@@ -228,17 +229,40 @@ clist 只覆盖涨幅榜前 800 只，实测 476 行里 124 行没值（Go 是 '
   `{"points":[{"t":"09:30","zt":9,"ok":6,"tiers":{"1":3,"2":2,"3":1,"4":0,"5":0}}, …]}`
   栅格固定 242 点：09:30–11:30 + 13:00–15:00（`grid_minutes`，`zt_monitor.py:2697`）；
   分子=该分钟仍封在涨停价上的只数（`sealed_intervals`：逐笔段优先；**未封住的个股段尾截到 14:56**）。
-- `HotBlocks(kind string)`，kind=`concept|style` → 复刻 `zt_gui.py:1983` 那张表：
+- `HotBlocks(kind string)`，kind=`concept|style|industry` → 复刻 `zt_gui.py:1983` 那张表
+  （**`industry` 是 2026-12-02 新增的 Go 侧维度，Python 没有对照**）：
   `[{"name":"新能源车","cnt":14,"codes":"中马传动(5257万) 东方中科(4726万) …"}]`
-  各取 **前 25**（`-cnt, name` 排序）；`codes`=该板块当日涨停股按 `seal_amount` 降序**前 6**，
+  各取 **前 25**（`-cnt, name` 排序）；`codes`=该板块当日**封板**股按 `seal_amount` 降序**前 6**，
   格式 `名称(封单额)`，金额用 Python `fmt_amt` 口径（≥1e8 `%.2f亿`、≥1e4 `%.0f万`、否则 `%.0f`）。
+
+  三档的数据来源与可加性（界面上方那句口径小字就是它，`present.HotKindNote`）：
+
+  | kind | 来源 | 一只票挂几块 | 板块指数码 | 各组 `cnt` 相加 |
+  |---|---|---|---|---|
+  | `concept` | `infoharbor_block.dat` 的 GN 段（269 块） | 多个（可重叠） | 880xxx（269 块全有码） | 会**远超**当日封板只数 |
+  | `style` | 同上的 FG 段（161 块） | 多个（可重叠） | 880xxx（158 块有码；`深港通SZ`/`融资融券`/`沪港通SH` 没码 → 走势页取不到日K） | 同上 |
+  | `industry` | `tdxhy.cfg` 的行业列取**二级**（实测 128 个行业名；2026-12-02 之前是三级/349 个。层级只有一个真源：`blocks.hyLevelRunes`） | **只有一个**（互斥） | 881xxx（`Data.HyIndex` 是全 467 个名字→码，v5 起带上；128 个二级名**每一个都有码**） | **= 当日封板只数**（行业名缺失的 79 只归 `（未标行业）` 桶） |
+
+  行业这一维**只有一个真源**：`blocks.Hy[code].Name`（层级 = `blocks.hyLevelRunes`，当前 4=二级）。
+  涨停列表的 `tdx_industry` 列与上面这一档吃的就是它，所以换层级时两边一起换 —— 2026-12-02 从三级改二级，
+  缓存格式随之 v5→v6（那份 `tdx_blocks_cache.json` 与 Python 共用，不换版本就会两边互吃对方的层级）。
+  与 Python 的 `tdx_industry`（仍是三级）从此是一处**有意偏离**，登记在 `docs/扫尾清单.md §3`。
+
+  **未知 kind → 空表**（2026-12-02 起）。之前是「非 `style` 一律当 concept」，界面多一个按钮就会
+  **静默拿到概念榜**：有数据、画得出来、像素用例全绿，其实一档都不是那个口径 —— 这条由
+  `internal/api/hot_codes_test.go::TestHotBlocksUnknownKindIsEmpty` 钉住。
 - `BlockTrend(days int, src string, online bool)`，src=`auto|tdx7709|em` → 复刻
   `reload_trend`（`zt_gui.py:1255`）+ `bt.block_kline`/`bt.trend_stats`（`block_trend.py:362/460`）。
+  名单 = **三档热度榜各前 25 合并**（最多 75 行，顺序 concept→style→industry，行序仍由
+  `present.TrendDefaultSort` 定：今日% 降序 = 「按涨幅排」）。
   2026-11-28 取数清理：**只在线取**（`via` 只会是 `7709` 或 `em`），`src='tdx'`（只走本机 vipdoc）已废弃、
   按 `auto` 归一；`online=false` 时不再有本机日线退路，直接给空。`prev`（板块分时昨收）同样只来自 7709 在线K线。
+  2026-12-02：**东财兜底只对 `concept` 档生效**（东财没有风格板块这套分类，行业另有一套名：`hybk` 短名 /
+  `f100` 带 Ⅱ），风格与行业在 7709 取不到就整行缺席并在页底口径句里点名，不做近似匹配顶包。
 
   ```json
-  [{"name":"新能源车","cnt":14,"label":"通达信 880951（7709 在线K线）","src":"通达信7709",
+  [{"key":"concept|新能源车","kind":"concept","name":"新能源车","cnt":14,
+    "label":"通达信 880951（7709 在线K线）","src":"通达信7709",
     "via":"7709","code":"880951","how":"gn","range":"[20260618, 20261113]","live":100,"note":"",
     "bars":[{"d":20261113,"o":…,"h":…,"l":…,"c":…,"v":…,"a":…,"up":108,"down":974,"net":1}],
     "s":{"n":100,"last":…,"today":…,"up_today":108,"down_today":974,"breadth20":…,"chg5":…,
@@ -246,8 +270,21 @@ clist 只覆盖涨幅榜前 800 只，实测 476 行里 124 行没值（Go 是 '
          "above_ma20":false,"up_run":0,"down_run":2,"new_hi":false,"range":"2026-06-18~2026-11-13"}}]
   ```
 
-  表头 13 列（`zt_gui.py:774-783`）：概念 / 涨停 / 来源 / 指数 / 区间 / 区间% / 20日% / 5日% / 今日% / 距高点% / MA20 / 涨\跌 / 宽度20d。
-- `BlockMinute(name string, date int)` → 复刻 `bt.block_minute` + `bt.minute_stats`（`block_trend.py:542/572`），**键名照 Python 原样**：
+  新增两键：`kind`（口径码）与 **`key`**（= `kind|name`，界面行主键）。主键从 `name` 换成 `key` 是因为
+  三档合并后名字**可能**撞：三级口径下实测「聚氨酯」「跨境电商」「燃料电池」同时是概念板块名和行业板块名
+  （`present.Grid.SetAll` 用 `map[key]` 存行，撞了就是一行顶掉另一行）。2026-12-02 行业改成二级后，
+  实测三份名单求交同名 **0 个**（269 概念 / 161 风格 / 128 行业）——但主键照旧带 kind：名字来自外部
+  板块文件，撞不撞不由我们定，而顶包的后果是画出另一个板块的曲线。
+  7709 成功行的 `how`：概念 `gn`（与 Python 夹具逐字节一致）、风格 `fg`、行业 `hy`。
+  表头 **14 列**（2026-12-02 在「板块」后插一列「类型」；`zt_gui.py:774-783` 那 13 列是旧口）：
+  板块 / 类型 / 涨停 / 来源 / 指数 / 区间 / 区间% / 20日% / 5日% / 今日% / 距高点% / MA20 / 涨\跌 / 宽度20d。
+- `BlockMinute(name string, date int, kind string)` → 复刻 `bt.block_minute` + `bt.minute_stats`（`block_trend.py:542/572`），
+  `kind` 决定去 GN / FG / `HyIndex` 哪张表找指数码（880xxx / 880xxx / 881xxx），**空按 `concept`**（与改名前行为一致）；
+  必须带 kind：同名跨档的行只按名字取会顶包（三级口径下「聚氨酯」就是这种；二级口径下实测没有同名，
+  但这条签名不放开——名字来自外部文件）。
+  实测这三类码在 7709 上都是 market=1，日K 与 240 点分时都取得到（2026-12-02 `--probe-minute`：
+  稀土 881083 昨收 743.34、有色 881070 1166.21、3D打印 880569 3220.81、MSCI中盘 880771 1315.10）。
+  **键名照 Python 原样**：
   `{"name":…,"code":"880951","date":20261113,"prev":…,"prev_src":"7709日线","label":…,"live":0,
     "points":[["09:30",价,量],…],"stats":{"open":…,"open_chg":…,"close":…,"chg":…,"high":…,"high_t":…,
     "low":…,"low_t":…,"am_chg":…,"pm_chg":…,"tail_chg":…,"above_prev":…}}`
@@ -294,14 +331,26 @@ window.ZTChart = {
 - 前端渲染节流 1 秒（对齐 `RENDER_TICK_MS=1000`）。
 - `status` 里带 `round`（引擎轮次，样例见 §2）。三个页签的数据按「**round 变了**（≥3 秒节流）或 20 秒兜底」拉一次
   `Promotion/PromoCurve/HotBlocks` —— 等价 Python 的「每轮 `publish` 里算 promo/curve/hot」（`zt_gui.py:289-317`）。
-  概念100日走势**不是每轮**：进页 / 点「重新取数」 / 热度榜变化且距上次 ≥60 秒 才重取（`zt_gui.py:1023-1030, 1236-1242`）。
+  板块走势**不是每轮**：进页 / 点「重新取数」 / 热度榜变化且距上次 ≥60 秒 才重取（`zt_gui.py:1023-1030, 1236-1242`）。
+2026-12-02 起那个「热度榜指纹」覆盖**三档**（`concept`+`style`+`industry` 依次拼 `名:家数`）：只喂 concept 的话
+行业/风格榜换了走势页永远不重取。MyGo 因此在走势页一拍里取三档热度（读后端每轮快照，无额外网络成本）；
+Wails 口 `fetchHot` 每个窗口取三档（原来两档）。
 
 ## 7. 页签（与 `zt_gui.py` 一一对应）
 
 1. 涨停列表（可排序、导出 CSV、右键复制到剪贴板）
 2. 晋级率曲线（页内：显示小样本档位(昨日<3只) / 右轴：当日涨停家数 + 口径句 + 读数；数据 `Promotion()` + `PromoCurve()`；顶部统计条有摘要 `#promoLbl/#promoNote`）
-3. 板块热度（**表格**：板块 / 涨停家数 / 代表个股(按封单)；概念板块·风格板块单选；前 25；双击 → 概念100日走势并选中；数据 `HotBlocks(kind)`）
-4. 概念100日走势（13 列表占满左侧 + 右侧两图：**上图** `#cvMinute`=该概念当日分时（`blockMinute`/叠加 `blockMinuteOverlay`）、**下图** `#cvDay`=它的 100 日K（`blockKline`/叠加 `blockOverlay`），随左侧选中行联动；控件：回看 60/100/180/250、数据源 自动·只走7709在线·东财（**「本机离线」已随取数清理删除**）、联网开关、叠加对比全部、重新取数；懒加载 + 60 秒闸门；数据 `BlockTrend`/`BlockMinute`）
+3. 板块热度（**表格**：板块 / 涨停家数 / 代表个股(按封单)，三档共用同一份列定义；
+   **概念板块·风格板块·行业板块**三个子页单选（默认概念，重启不记忆）；每档前 25；
+   页内一行口径小字（行业互斥 / 概念风格可重叠，`present.HotKindNote`）；
+   双击任意一档的行 → 板块走势并选中同一行；数据 `HotBlocks(kind)`；导出名带档：`zt_hot_<kind>.csv`）
+4. 板块走势（原「概念100日走势」，2026-12-02 改名 + 三类化。**14 列**表占满左侧 + 右侧两图：
+   **上图** `#cvMinute`=该板块当日分时（`blockMinute`/叠加 `blockMinuteOverlay`）、
+   **下图** `#cvDay`=它的 100 日K（`blockKline`/叠加 `blockOverlay`），随左侧选中行联动；
+   行 = 三档热度榜各前 25 合并，默认按 今日% 降序（= 按涨幅排），列头不可点；
+   控件：回看 60/100/180/250、数据源 自动·只走7709在线·东财（**「本机离线」已随取数清理删除**；
+   东财这档只对概念有效）、联网开关、叠加对比全部、重新取数；懒加载 + 60 秒闸门；
+   数据 `BlockTrend`/`BlockMinute(name,date,kind)`）
 5. 周期相位（表：相位/强度/天数/涨停数/宽度/密度/背离`!`/龙头/理由；自动选中第一行）
 6. 辨识度·信号（obs + identity 两套权重：二阶段龙头 leader2 / 新卡位 newlead）
 7. 情绪温度（`tempAvg`）
@@ -349,7 +398,7 @@ window.ZTChart = {
 | `ViewCells(table string, rows []map[string]any)` | 前端手上那批行（**原样**，不排序不过滤） | 与入参 1:1：`[{key,row_class,side_info,cells:[{text,class,title,mark,empty}…]}]`，`cells` 顺序 = `ViewColumns` 顺序 |
 | `PromoText(promo map[string]any, curve []map[string]any)` | `Promotion()` 的返回 + `PromoCurve().points` | `{summary,note,curve_note}` |
 | `StatusBits(status map[string]any, rowCount int, cycleDate string, lastCycleAtMillis float64, usePull bool)` | `status` 事件原样；`rowCount` = **表格里的行数**；`lastCycleAtMillis` = 前端收到上次快照的时刻 | 10 段 `{text,class,pre,bold,post}`；`bold=null` 表示整段不加粗（错误段套 `<span class="err">`、通道段是裸文本）；`<b>` 由前端加 |
-| `TrendView(list []map[string]any)` | `BlockTrend` 原样返回；**或**热度榜（此时只取 `hot_key`） | `{rows:[13 列行],note,hot_key}`；`rows` 的**默认行序 = 今日% 降序**（`present.TrendDefaultSort`，2026-12-01 用户要求；`api.viewGrid("trend")` 建的表上带着这个 SortKey，两个口同源。`ViewCells` 本身仍不排序，行序由前端/Grid 决定） |
+| `TrendView(list []map[string]any)` | `BlockTrend` 原样返回；**或**热度榜（此时只取 `hot_key`；传**三档合并**名单） | `{rows:[14 列行],note,hot_key}`；`rows` 的**默认行序 = 今日% 降序**（`present.TrendDefaultSort`，2026-12-01 用户要求；`api.viewGrid("trend")` 建的表上带着这个 SortKey，两个口同源。`ViewCells` 本身仍不排序，行序由前端/Grid 决定。行主键 `key`=`kind|name`，见 §4.1） |
 | `SideInfo(kind string, row map[string]any)` | `kind=stock\|concept` | 一句详情文本（`""` = 该 kind 不驱动详情区） |
 | `IdentCards(identity map[string]any)` | `cycle:snapshot.identity` | `[{concept,sub,groups:[{key,label,items:[{score,code,name,text}]}]}]`（概念名按字典序） |
 | `EventRows(events []map[string]any)` | **整个** events 数组（`__k` 的下标是 `len(events)-800+i`，切片会算歪） | 尾部 800 条，每行多一个 `__k` |

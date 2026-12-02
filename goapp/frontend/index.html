@@ -44,7 +44,10 @@
   <button data-tab="rows" class="on">涨停列表</button>
   <button data-tab="promo">晋级率曲线</button>
   <button data-tab="heat">板块热度</button>
-  <button data-tab="trend">概念100日走势</button>
+  <!-- 页签名 2026-12-02 从「概念100日走势」改成「板块走势」：这一页的行集合已经是
+       概念/风格/行业三档热度榜各前 25 合并，"概念"两字不再覆盖整页。
+       data-tab / #pane-trend / ZT_TABLES.trend / CSV 里的 M.tab 这些**键一律没动**，只改显示文字。 -->
+  <button data-tab="trend">板块走势</button>
   <button data-tab="phase">周期相位</button>
   <button data-tab="ident">辨识度·信号</button>
   <button data-tab="temp">情绪温度</button>
@@ -74,19 +77,26 @@
       <div id="curveNote" class="note"></div>
     </section>
 
-    <!-- 板块热度：单选 + 三列表 + 双击联动，照 zt_gui.py:720-739（fr2） -->
+    <!-- 板块热度：单选 + 三列表 + 双击联动，照 zt_gui.py:720-739（fr2）。
+         2026-12-02 加第三档「行业板块」（通达信行业·二级，指数码 881xxx）：三档共用同一张三列表，
+         所以单选下面多挂一行 #hotNote 说清两家的口径差别（行业互斥 / 概念·风格可重叠），
+         否则很容易拿行业的只数去和概念的只数比。文案归 present.HotKindNote，JS 里有逐字副本。 -->
     <section id="pane-heat" class="pane">
       <div class="panehead">
         <label class="rd"><input type="radio" name="hotKind" value="concept" checked><span>概念板块</span></label>
         <label class="rd"><input type="radio" name="hotKind" value="style"><span>风格板块</span></label>
+        <label class="rd"><input type="radio" name="hotKind" value="industry"><span>行业板块</span></label>
         <span class="cap right">双击某个板块 → 看它的 100 日日K走势</span>
       </div>
+      <div id="hotNote" class="note"></div>
       <div id="tblHot" class="tblwrap"></div>
     </section>
 
-    <!-- 概念100日走势：回看/数据源/联网/叠加/重新取数 + 13 列表；图在右侧（上=板块当日分时，下=概念 100 日K），
-         与左侧选中的概念指数联动。2026-11-28 按要求把页面中间那块图去掉了，
-         「看 日K/分时」单选也跟着删 —— 两张图现在同时显示，没得切。 -->
+    <!-- 板块走势（原「概念100日走势」）：回看/数据源/联网/叠加/重新取数 + 14 列表；图在右侧
+         （上=板块当日分时，下=板块 100 日K），与左侧选中的板块指数联动。
+         2026-11-28 按要求把页面中间那块图去掉了，
+         「看 日K/分时」单选也跟着删 —— 两张图现在同时显示，没得切。
+         2026-12-02 行集合换成概念/风格/行业三档各前 25，加「类型」列（13 列 → 14 列）。 -->
     <section id="pane-trend" class="pane">
       <div class="panehead toolbar">
         <span class="lbl">回看</span>
@@ -104,7 +114,7 @@
         <span id="trBusy" class="right"></span>
       </div>
       <div id="tblTrend" class="tblwrap"></div>
-      <div id="trendNote" class="note">打开本页或点「重新取数」才会取板块日K；数据一律走 7709 在线（与列表同口径，本机 vipdoc 已不再读），取不到才退东财 BKxxxx。右侧上图=该概念当日分时（7709），下图=它的日K。</div>
+      <div id="trendNote" class="note">打开本页或点「重新取数」才会取板块日K；数据一律走 7709 在线（与列表同口径，本机 vipdoc 已不再读），取不到才退东财 BKxxxx（只对概念档有效）。右侧上图=该板块当日分时（7709），下图=它的日K。</div>
     </section>
     <section id="pane-phase" class="pane">
       <div class="panehead"><span id="phaseMeta">周期：未刷新</span>

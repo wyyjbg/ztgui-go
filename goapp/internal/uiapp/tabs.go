@@ -1,6 +1,6 @@
 package uiapp
 
-// tabs.go —— 九个页签的主体。九页都已接线：涨停 / 晋级率曲线 / 板块热度 / 概念100日走势 /
+// tabs.go —— 九个页签的主体。九页都已接线：涨停 / 晋级率曲线 / 板块热度 / 板块走势 /
 // 周期相位 / 辨识度·信号 / 情绪温度 / 事件流 / 日志。
 // 两张图的画法不在这里（曲线在 promo_paint.go、温度在 temp_paint.go、分时日K 在 charts.go），
 // 这里只排版 + 空态句子；热度行**双击跳走势页**通过 tableOpts.onDouble 接（grid.go）。
@@ -17,6 +17,9 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"dingpan/internal/api"
+	"dingpan/internal/present"
 )
 
 func (u *uiRuntime) tabBody(c *ui.Context) {
@@ -64,7 +67,7 @@ func (u *uiRuntime) tabBody(c *ui.Context) {
 	}
 }
 
-// hotTab 板块热度：概念/风格单选 + 三列表。
+// hotTab 板块热度：概念/风格/行业三个子页单选 + 三列表（列定义三档共用一份）。
 // 旧口是「一次取两档、切档只重渲染」（app.js:1084-1091）；这里改成按需取单档（少一半请求），
 // 代价是切档后最多等一拍（hotKind 变了会立刻重取，见 shell.go）。
 // 列头**不可排序**（sortable:false，与 Python/旧口一致）。
@@ -72,7 +75,9 @@ func (u *uiRuntime) hotTab(c *ui.Context) {
 	t := c.Theme()
 	ui.Column(c).Grow(1).Gap(6).AlignItems(ui.Stretch).Children(func() {
 		ui.Row(c).Gap(8).Padding(2, 2).Children(func() {
-			for _, one := range []struct{ key, label string }{{"concept", "概念板块"}, {"style", "风格板块"}} {
+			for _, one := range []struct{ key, label string }{
+				{api.KindConcept, "概念板块"}, {api.KindStyle, "风格板块"}, {api.KindIndustry, "行业板块"},
+			} {
 				one := one
 				if u.m.hotKind == one.key {
 					ui.PrimaryButton(c, one.label)
@@ -84,17 +89,25 @@ func (u *uiRuntime) hotTab(c *ui.Context) {
 			}
 			ui.Text(c, fmt.Sprintf("取数 %s", mTime(u.m.hotAt))).TextColor(t.TextMuted).FontSize(11)
 		})
-		// onDouble：与旧口 app.js:1069 一样，双击热度榜某行 → 跳到「概念100日走势」并选中它。
+		// 口径小字：三档放一张表里最容易犯的错是拿行业的只数去和概念的只数比。
+		// 行业是**一对一**（每股只挂一个行业），概念/风格是**多对多**。
+		if note := present.HotKindNote(u.m.hotKind); note != "" {
+			ui.Text(c, note).TextColor(ColNote).FontSize(12)
+		}
+		// onDouble：与旧口 app.js:1069 一样，双击热度榜某行 → 跳到「板块走势」并选中它。
+		// 2026-12-02 起三档都能跳：走势页的名单就是这三档各前 25，行业/风格行也取得到日K。
 		u.drawTable(c, tableOpts{
 			table:    "hot",
 			sortable: false,
 			onDouble: u.m.jumpToTrend,
-			empty:    "热度榜还没取到（本页 20 秒刷一次）",
+			empty:    fmt.Sprintf("热度榜还没取到（%s档，本页 20 秒刷一次）", present.KindLabel(u.m.hotKind)),
 		})
 	})
 }
 
-// trendTab 概念100日走势：工具条（回看/数据源/联网/重新取数）+ 13 列表 + 页底口径说明。
+// trendTab 板块走势：工具条（回看/数据源/联网/重新取数）+ 14 列表 + 页底口径说明。
+// 2026-12-02：页签从「概念100日走势」改名，行集合从只有概念扩成
+// 概念/风格/行业三档各前 25 合并，默认按今日% 降序（= 按涨幅排）。
 // 控件与默认值照旧口（index.html:91-105）；「叠加对比」暂未接（只影响绘制，不影响口径）。
 func (u *uiRuntime) trendTab(c *ui.Context) {
 	t := c.Theme()
@@ -116,7 +129,7 @@ func (u *uiRuntime) trendTab(c *ui.Context) {
 		if u.m.trendNote != "" {
 			ui.Text(c, u.m.trendNote).TextColor(ColNote).FontSize(12)
 		}
-		u.drawTable(c, tableOpts{table: "trend", sortable: false, empty: "概念100日走势还没取到（60 秒闸门 + 热度榜指纹没变就不重取，点「重新取数」可强推）"})
+		u.drawTable(c, tableOpts{table: "trend", sortable: false, empty: "板块走势还没取到（60 秒闸门 + 热度榜指纹没变就不重取，点「重新取数」可强推）"})
 	})
 }
 
@@ -372,7 +385,9 @@ func runExport(csv, table string, d exportDeps) string {
 // 所以不会在 build 期阻塞主线程等用户（vendor mygo/content.go:169-195 Update；
 // vendor mygo/loop.go:19-32 post、:34-55 drain）。
 func (u *uiRuntime) exportCSVToFile() {
-	csv, table := u.m.exportCSV(), u.m.currentTable()
+	// 表名走 csvTable()：热度页三档导出的文件名要带档名（zt_hot_industry.csv），
+	// 否则三档导出的文件同名，现场分不出谁是谁。
+	csv, table := u.m.exportCSV(), u.m.csvTable()
 	if u.win == nil {
 		// 连窗口都没有就弹不了对话框：走兜底路，但把「为什么没弹」当成对话框不可用记进日志（不静默）。
 		d := u.exportDeps()

@@ -35,7 +35,7 @@ const (
 	viewTableRow   = "row"   // 涨停列表
 	viewTablePhase = "phase" // 周期相位
 	viewTableHot   = "hot"   // 板块热度
-	viewTableTrend = "trend" // 概念100日走势
+	viewTableTrend = "trend" // 板块走势（原「概念100日走势」）
 	viewTableEvent = "event" // 事件流
 )
 
@@ -65,7 +65,10 @@ func viewGrid(table string) *present.Grid {
 		// 默认行序 = 今日% 降序（2026-12-01 用户要求「默认按 今日% 排序」）。
 		// SortKey 落在 Grid 上，`SetAll` 每拍都会按它重排；列头本来不可点
 		// （sortable=false，与旧口一致），所以这个默认序就是界面上看到的序。
-		g := present.NewGrid(present.TrendColumns(), "name")
+		// 主键从 name 换成 key（`类型|板块名`）：2026-12-02 三类板块并进一张表后 name 会撞——
+		// 聚氨酯/跨境电商/燃料电池 同时是概念板块名和行业板块名，用 name 当主键时
+		// 后写入的那行会顶掉前一行（Grid 用 map[key] 存行、order 里却留两把同名键）。
+		g := present.NewGrid(present.TrendColumns(), "key")
 		g.SortKey, g.SortAsc = present.TrendDefaultSort()
 		return g
 	case viewTableEvent:
@@ -240,7 +243,7 @@ func statusBitMap(b present.Bit) map[string]any {
 	return m
 }
 
-// TrendView 概念100日走势一屏要口径：13 列的行映射 + 页底口径说明 + 热度榜指纹。
+// TrendView 板块走势一屏要口径：14 列的行映射 + 页底口径说明 + 热度榜指纹（三档合并名单）。
 //
 // list 是 BlockTrend 的原样返回（{name,cnt,src,code,s,via,note,…}）。
 // hot_key 是 `名:家数` 拼起来的指纹（present.TrendHotKey），60 秒闸门比的就是它——

@@ -307,10 +307,11 @@ func (m *Model) minuteWithPrev(res map[string]any, code string) map[string]any {
 	return out
 }
 
-// jumpToTrend 板块热度表双击 → 切到「概念100日走势」并选中同一个板块。
+// jumpToTrend 板块热度表双击 → 切到「板块走势」并选中同一个板块。
 // 逐条对齐旧口 app.js:1374-1378（jump_trend）：① 切页；② 走势表是空的就强推一次取数；
-// ③ 按 name 选中（两张表的板块主键都是 name，所以名字就是通行证）。
-// **概念档和风格档都能跳**（旧口不区分），风格板块在走势表里选不中就只是不选中，不影响切页。
+// ③ 选中同一行。2026-12-02 起三档都能跳（走势页的名单就是三档各前 25，行业/风格行也取得到日K），
+// 而走势表的行主键换成 `类型|板块名`：热度页按 name 拿到的是热度行的键，要按**当前档**
+// 拼成走势行的身份（三级口径下聚氨酯/跨境电商/燃料电池 同名；改二级后实测不同名，但只按 name 选随时会选到另一档）。
 // 先切页再选行：selectRow 认的是**当前页**的表。
 func (m *Model) jumpToTrend(name string) {
 	if name == "" {
@@ -320,7 +321,7 @@ func (m *Model) jumpToTrend(name string) {
 	if g := m.gridOf("trend"); g == nil || g.Count() == 0 {
 		m.trendForce = true
 	}
-	m.selectRow(name)
+	m.selectRow(api.TrendRowKey(m.hotKind, name))
 }
 
 // currentTable 当前页签对应哪张表（"" = 这个页没有主表）。
@@ -338,6 +339,17 @@ func (m *Model) currentTable() string {
 		return "event"
 	}
 	return ""
+}
+
+// csvTable 导出 CSV 的文件名里用的表名。
+// 热度页三档共用一张 hot 表：不带档名会导出三个都叫 zt_hot.csv 的文件，
+// 现场拿两份根本分不出谁是谁（2026-12-02 加行业档时一并改掉）。其它页照旧。
+func (m *Model) csvTable() string {
+	table := m.currentTable()
+	if table == "hot" {
+		return "hot_" + m.hotKind // hot_concept / hot_style / hot_industry
+	}
+	return table
 }
 
 // gridOf 表名 → Grid（界面渲染时统一走这一个入口，列定义与状态都在 present 里）。
@@ -375,7 +387,7 @@ type roundPlan struct {
 	cycle     bool
 	cycleDays int
 
-	hotKinds []string // 这一拍要取哪几档热度（走势页也要 concept 那档，指纹要用）
+	hotKinds []string // 这一拍要取哪几档热度（热度页取当前档；走势页取全部三档，指纹要用合并名单）
 
 	trend       bool
 	trendDays   int
@@ -388,9 +400,13 @@ type roundPlan struct {
 	chartCode  string
 	chartBars  int
 	chartBlock string
-	chartIdx   string
-	chartMin   bool
-	chartDay   bool
+	// chartBlockKind 板块分时按哪一档找指数码（concept/style/industry）。
+	// 合并三档后 name 可能不唯一（三级口径下聚氨酯/跨境电商/燃料电池 同名；二级下实测不同名），
+	// 只按名字取分会时被另一档顶包。
+	chartBlockKind string
+	chartIdx       string
+	chartMin       bool
+	chartDay       bool
 	// chartDayClear：选中换了、但这一行**没有**可取日K 的代码（走势页上来源是东财 BKxxxx
 	// 的那几行就没有 880xxx）。不请求，但必须把上一行留下的日K 清掉 —— 否则界面拿着
 	// 别的概念的蜡烛图冒充当前这一行（「K线没和品种联通」的另一半）。
@@ -429,16 +445,20 @@ func (m *Model) buildPlan(now time.Time) roundPlan {
 			p.cycle, p.cycleDays = true, cycleDays
 		}
 	case tabHot:
-		// 档位（concept/style）切换要**立刻**重取，不能等 TTL。
+		// 档位（concept/style/industry）切换要**立刻**重取，不能等 TTL。
+		// 只取当前这一档：三档都是读后端每轮快照，没有网络成本，但界面上一屏也只用一档。
 		if now.Sub(m.hotAt) >= hotTTL || m.hotKind != m.hotKindFetched {
 			p.hotKinds = []string{m.hotKind}
 		}
 	case tabTrend:
 		// 旧口每轮都取 HOT.concept，走势页 60 秒闸门比的是**热度榜指纹**（present.TrendHotKey，
-		// 与旧口同一处实现）。我们按页取数，所以在走势页也顺手取 concept 那档：
+		// 与旧口同一处实现）。我们按页取数，所以在走势页也顺手取热度榜：
 		// 不然指纹永远是旧的，闸门就退化成纯 60 秒定时（比 Python 多一倍请求）。
-		p.hotKinds = []string{"concept"}
-		hk := present.TrendHotKey(m.hotGrid.Rows())
+		// 2026-12-02：走势页的名单变成「三档各前 25 合并」，指纹必须覆盖**三档**——
+		// 只喂 concept 的话，行业/风格榜换了走势页永远不重取（反过来，用户在热度页切档
+		// 会把 hotGrid 换成另一档，喂它算指纹就会出现虚假变化、白取一轮 75 个板块）。
+		p.hotKinds = hotKinds
+		hk := present.TrendHotKey(m.hotKeyRows())
 		// Due 会推进 CheckAt，所以只能在 UI 线程调（这里就是）。
 		if m.trendGate.Due(now, hk) || m.trendForce {
 			p.trend, p.trendDays, p.trendSrc, p.trendOnline = true, m.trendDays, m.trendSrc, m.trendOnline
@@ -483,31 +503,39 @@ func (m *Model) buildPlan(now time.Time) roundPlan {
 		if row == nil {
 			break
 		}
-		// 指数字段的键是 **`code`**（present.TrendColumns 那 13 列里 Title=指数 的那一列，
+		// 指数字段的键是 **`code`**（present.TrendColumns 那 14 列里 Title=指数 的那一列，
 		// 键就叫 code；行上**没有** `index` 这个键）。这里以前写的是 row["index"]，
 		// 于是每一行都算出空代码 → `p.chartDay` 恒假 → 下面那张日K 一次都没请求过，
-		// 界面只能显示上一张留下的或空的 —— 现场就是「概念100日走势的K线没和品种联通」。
+		// 界面只能显示上一张留下的或空的 —— 现场就是「板块走势的K线没和品种联通」。
 		// 注意别和涨停页混：涨停页行上的 `code` 是**个股代码**，走势页行上的 `code` 是
-		// **通达信板块指数 880xxx**（两个 grid 各自的行，键同名不同义，契约见 present）。
+		// **通达信板块指数**（概念/风格 880xxx、行业 881xxx；两个 grid 各自的行，
+		// 键同名不同义，契约见 present）。
 		name, idx := present.Str(row["name"]), present.Str(row["code"])
+		kind := present.Str(row["kind"])
+		// 选中身份用 `key`（`类型|板块名`）而不是 name：合并三档后「聚氨酯」这类名字
+		// 同时是概念行和行业行，用 name 记会让第二行看起来「没换选中」，两张图都不重取。
+		ident := present.Str(row["key"])
+		if ident == "" {
+			ident = name
+		}
 		if name == "" && idx == "" {
 			break
 		}
-		changed := force || m.selKey != "b:"+name
+		changed := force || m.selKey != "b:"+ident
 		if changed {
-			m.selKey = "b:" + name
+			m.selKey = "b:" + ident
 		}
 		p.chartMin = changed || m.chartGate.NeedMinute(now, false)
 		p.chartDay = (changed || m.chartGate.NeedDay(now, false)) && idx != ""
 		if changed && idx == "" {
-			// 来源是东财（BKxxxx）的那些概念没有通达信指数代码 → 不请求，但要清图 + 说清楚。
+			// 来源是东财（BKxxxx）的那些行没有通达信指数代码 → 不请求，但要清图 + 说清楚。
 			p.chartDayClear = true
-			m.chartSkip = "这一行的来源没有板块指数代码（只有通达信 880xxx 才有日K）"
+			m.chartSkip = "这一行的来源没有板块指数代码（只有通达信 880xxx/881xxx 才有日K）"
 		}
 		if p.chartMin || p.chartDay {
 			// 走势页下面那张是**指数日K**（旧口用页内 trend 数据，这里按指数代码直接取），
 			// 根数跟着页上「回看」那个下拉走（100/120…），不是涨停页那个固定 45。
-			p.chartKind, p.chartBlock, p.chartIdx, p.chartBars = "block", name, idx, m.trendDays
+			p.chartKind, p.chartBlock, p.chartBlockKind, p.chartIdx, p.chartBars = "block", name, kind, idx, m.trendDays
 			m.chartsReq++
 		}
 	}
@@ -586,13 +614,25 @@ func (u *uiRuntime) diagLine() string {
 	table := m.currentTable()
 	g := m.gridOf(table)
 	label := table
+	if table == "hot" {
+		// 热度页三档共用一张 hot 表：不写档名就看不出屏上是概念、风格还是行业，
+		// 而这行小字正是用来判「取到的是不是这一档」的。
+		label = "hot/" + present.KindLabel(m.hotKind)
+	}
 	if g == nil {
 		label, g = "无主表", m.grid
 	}
-	return fmt.Sprintf("表=%s 行=%d/%d 过滤=%q 排序=%s ↑=%v 选中=%s 图表请求=%d 上次取数=%s",
+	// 第三种「表里没几只」：当日候选扫描那一拍没取全（2026-12-02 现场——开屏那 4 分钟里主会话
+	// 被站点掐了，回来第一拍五档 0 回包）。以前这只能从 ztgui.log 里看出来，界面上
+	// 「行 8/8」看着就像"今天只有 8 只涨停"。`status.cand_ok=false` 就是那个信号。
+	unswept := ""
+	if v, ok := m.status["cand_ok"]; ok && v == false {
+		unswept = " 行情未扫全(下一轮重试)"
+	}
+	return fmt.Sprintf("表=%s 行=%d/%d 过滤=%q 排序=%s ↑=%v 选中=%s 图表请求=%d 上次取数=%s%s",
 		label, g.Visible(), g.Count(), m.filterText,
 		orDash(g.SortKey), g.SortAsc, orDash(g.SelKey()),
-		m.chartsReq, m.lastFetch.Format("15:04:05"))
+		m.chartsReq, m.lastFetch.Format("15:04:05"), unswept)
 }
 
 func orDash(s string) string {

@@ -87,7 +87,7 @@ func barsDiskSpec(t *testing.T, dir string, cli trend.BarsClient, target, days i
 	data := &blocks.Data{Blocks: map[string]map[string]blocks.BlockMeta{
 		"GN": {"甲概念": {Index: "880951"}}}}
 	return trendSpec{
-		Names:    []trendName{{Name: "甲概念", Cnt: 3}},
+		Names:    []trendName{{Name: "甲概念", Cnt: 3, Kind: KindConcept}},
 		Days:     days,
 		Src:      "auto",
 		Online:   cli != nil,
@@ -371,7 +371,7 @@ func TestBlockMinuteBarsDiskSharesDayK(t *testing.T) {
 
 	rebootBarsDisk()
 	cli2 := &barsDiskSpyClient{last: todayStr}
-	m := buildBlockMinute("甲概念", today, barsDiskSpec(t, dir, cli2, today, 100))
+	m := buildBlockMinute("甲概念", today, "", barsDiskSpec(t, dir, cli2, today, 100))
 	if m == nil {
 		t.Fatalf("分时取不到")
 	}

@@ -1,6 +1,6 @@
 package api
 
-// panels_dump.go —— 把三个页签（晋级率 / 板块热度 / 概念100日走势）的后端 payload 落盘，
+// panels_dump.go —— 把三个页签（晋级率 / 板块热度三档 / 板块走势）的后端 payload 落盘，
 // 供 `tools\go_panels_parity.py` 与 Python 本体导出的金标准夹具
 // （`testdata/golden/promo_<date>.json`，由 `tools\gen_go_golden_promo.py` 生成）逐字段对拍。
 //
@@ -47,9 +47,13 @@ func DumpPanels(target any, path string, days int, trendSrc string, online bool)
 		missing = append(missing, "App.PromoCurve")
 	}
 	if p, ok := target.(hotBlocksAPI); ok {
+		// 三档热度榜。`industry` 是 2026-12-02 新增的 Go 侧维度：Python 那份 golden 夹具里
+		// 没有这一键，对拍时按「Go 新增、无对照」登记（见 docs/GO_迁移结果.md），
+		// 而不是把它塞进 concept/style 两行里混着比。
 		out["hot"] = map[string]any{
-			"concept": p.HotBlocks("concept"),
-			"style":   p.HotBlocks("style"),
+			"concept":  p.HotBlocks(KindConcept),
+			"style":    p.HotBlocks(KindStyle),
+			"industry": p.HotBlocks(KindIndustry),
 		}
 	} else {
 		missing = append(missing, "App.HotBlocks")

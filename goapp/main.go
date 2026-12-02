@@ -59,7 +59,7 @@ func main() {
 		barsRefr   = flag.Int("bars-refresh", 0, "日K 兜底重取：状态没变也每 N 轮重取一次（0=默认 10 轮；负数=关掉这条兜底）")
 		start      = flag.Bool("start", true, "启动后立刻开始扫描")
 		dev        = flag.String("dev", "", "开发模式：从磁盘目录读前端（不打包）——**只有 -tags wailsui 回滚口吃这个开关**，MyGo 界面忽略")
-		uiTab      = flag.String("ui-tab", "", "界面起来时先显示哪个页签（按标签找：涨停列表/晋级率曲线/板块热度/概念100日走势/周期相位/辨识度·信号/情绪温度/事件流/日志）")
+		uiTab      = flag.String("ui-tab", "", "界面起来时先显示哪个页签（按标签找：涨停列表/晋级率曲线/板块热度/板块走势/周期相位/辨识度·信号/情绪温度/事件流/日志；2026-12-02 起「概念100日走势」改名「板块走势」）")
 		uiSelect   = flag.String("select", "", "界面起来后**选中涨停表里这一代码**（右侧分时/日K 就画它）；找不到就空着并记日志，不擅自选别的行。查「某只读不到数据」用这个，别靠第一行")
 		dir        = flag.String("dir", "", "缓存/输出目录（默认程序所在目录，与 Python 版共用同一批缓存文件）")
 		date       = flag.String("date", "", "盯盘日期 YYYYMMDD（默认当天）")
@@ -81,12 +81,14 @@ func main() {
 		csv        = flag.String("csv", "", "--once 时把结果写成 CSV（逗号分隔、41 列、带 BOM）")
 		dumpRows   = flag.String("dump-rows", "", "--once 时把 status+全部行写成 JSON 到这里")
 		dumpCyc    = flag.String("dump-cycle", "", "--cycle 时把周期完整快照（rows/obs/identity/temp/avg）写成 JSON 到这里")
-		dumpPan    = flag.String("dump-panels", "", "--once 时把三个页签的后端数据（晋级率摘要/分钟级曲线/板块热度/概念日K）写成 JSON，供 tools\\go_panels_parity.py 逐字段对拍")
+		dumpPan    = flag.String("dump-panels", "", "--once 时把三个页签的后端数据（晋级率摘要/分钟级曲线/板块热度三档/板块日K）写成 JSON，供 tools\\go_panels_parity.py 逐字段对拍")
 		dumpView   = flag.String("dump-view", "", "--once 时用 internal/present 把「界面该显示成什么样」（单元格文本、状态文案、状态条、读数句子）写成 JSON：换 UI 前后各跑一次，diff 它就够，不用开浏览器")
 		fixtureRow = flag.String("fixture-rows", "", "离线夹具取数：把 --dump-rows 导出的 JSON 直接喂给界面（不连 7709、不读板块、不跑引擎）。测「UI 本身多贵」必须有这个口，否则数字里混着全市场扫描；换 UI 前后各跑一次就是干净的对比")
 		fixtureInt = flag.Int("fixture-interval", 2000, "--fixture-rows 的每轮间隔（毫秒）")
 		fixtureJit = flag.Int("fixture-jitter", 20, "--fixture-rows 每轮轻微扰动几行（0=完全静态，看不出增量刷新的成本）")
 		probeMin   = flag.String("probe-minute", "", "无界面只取分时并打印统计（查「分时显示异常」用）：market:code[:date]，逗号分隔多只，例 1:600825:20261127,0:002614；"+
+			"b:板块名[:date] 取**板块指数**分时（概念/风格 880xxx、行业 881xxx；可写 b:industry:稀土 指定哪一档，不写按 concept）；"+
+			"k:market:code[:date] 取日K；t:N 打印板块走势前 N 行（默认 100 日回看，N≤0 按 8 行）；"+
 			"写 rows=联网核实**当前涨停表每一行**的分时+日K（rows:old 再照「市场一律当深市」那版口径核一遍，看差多少）")
 		showVer = flag.Bool("version", false, "打印版本号与界面口径就退出（分发包里先跑这个，确认可执行位与标签都对）")
 	)
@@ -378,7 +380,7 @@ func asFloatAny(v any) (float64, bool) {
 //   - `b:板块名[:date]`        板块指数分时（走 BlockMinute → trend，880xxx）
 //     「某概念板块的分时/昨收取不到」就是查这条（储能 880730 现场）。
 //   - `k:market:code[:根数]`   个股/指数日K（走 ChartDay —— 界面右侧那张日K 的同一入口）
-//   - `t[:N]`                  概念100日走势前 N 行：概念名→指数代码→日K 根数
+//   - `t[:N]`                  板块走势前 N 行：板块名→指数代码→日K 根数
 //     「走势页日K 和选中的概念不联通」就查这条（2026-12-01：行上指数代码的键是 `code`）。
 //   - `rows` / `rows:old`      全表逐行核实分时+日K（见 probeAllRows）
 //   - `promo`                  晋级率整条链逐环核实（昨日池取不到，见 api/promo_probe.go）
@@ -395,7 +397,15 @@ func runProbeMinute(es *api.EngineSource, spec string) {
 		case q == "promo":
 			wantPromo = true
 		case q == "t" || strings.HasPrefix(q, "t:"):
-			trendN, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(q, "t")))
+			// `t:20` 要把冒号后那段切下来：以前是 TrimPrefix(q,"t") → ":20" → Atoi 失败 →
+			// 静默回落到 8 行，写 `t:20` 的人看到 8 行还以为榜单只有 8 个板块。
+			nStr := strings.TrimSpace(q)
+			if i := strings.IndexByte(nStr, ':'); i >= 0 {
+				nStr = nStr[i+1:]
+			} else {
+				nStr = ""
+			}
+			trendN, _ = strconv.Atoi(nStr)
 			if trendN <= 0 {
 				trendN = 8
 			}
@@ -585,23 +595,43 @@ func probeAllRows(es *api.EngineSource, fixed bool) {
 	}
 }
 
-// probeBlockMinute 板块指数分时（880xxx，走 trend.BlockMinute）：把 code/点数/prev/来源打出来。
-// 「某概念板块的分时或昨收取不到」用这条（2026-11-28 现场：储能 880730）。
+// probeBlockMinute 板块指数分时（概念/风格 880xxx、行业 881xxx，走 trend.BlockMinute）：
+// 把 code/点数/prev/来源打出来。
+// spec = [kind:]板块名[:date]，kind ∈ concept|style|industry，不写按 concept（与改名前一致）。
+// 「某板块的分时或昨收取不到」用这条（2026-11-28 现场：储能 880730；
+// 2026-12-02 加了行业档，例 `b:industry:稀土` 核 881083）。
 func probeBlockMinute(es *api.EngineSource, spec string) {
 	parts := strings.Split(spec, ":")
+	kind := ""
+	if len(parts) >= 2 {
+		switch strings.TrimSpace(parts[0]) {
+		case api.KindConcept, api.KindStyle, api.KindIndustry:
+			kind = strings.TrimSpace(parts[0])
+			parts = parts[1:]
+		}
+	}
 	name := strings.TrimSpace(parts[0])
 	date := 0
 	if len(parts) >= 2 {
 		date, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
 	}
-	res := es.BlockMinute(name, date)
+	if kind == "" {
+		kind = api.KindConcept // 与界面/后端的默认一致：不写就是概念档
+	}
+	res := es.BlockMinute(name, date, kind)
 	if res == nil {
-		fmt.Printf("板块分时 %s：取不到（BlockMinute 返回空：无 880xxx 代码 / 站点不给分时 / 非交易日）date=%d\n", name, date)
+		fmt.Printf("板块分时 %s（kind=%s）：取不到（BlockMinute 返回空：这一档没有对应指数码 / 站点不给分时 / 非交易日）date=%d\n", name, kind, date)
 		return
 	}
 	pts, _ := res["points"].([]trend.MinutePoint)
-	fmt.Printf("板块分时 %s：code=%v date=%v 点数=%d prev=%v prev_src=%q live=%v\n",
-		name, res["code"], res["date"], len(pts), res["prev"], res["prev_src"], res["live"])
+	// `prev` 是 **\*float64**（`trend.go`，可为 nil）：直接 `%v` 打出来是 `0xc000...`，
+	// 读证据的人会以为昨收取丢了（界面那侧有 `numVal` 兜这一层，见 chart_paint.go:169）。
+	prev := "-"
+	if p, ok := res["prev"].(*float64); ok && p != nil {
+		prev = strconv.FormatFloat(*p, 'f', 2, 64)
+	}
+	fmt.Printf("板块分时 %s（kind=%s）：code=%v date=%v 点数=%d prev=%s prev_src=%q live=%v\n",
+		name, kind, res["code"], res["date"], len(pts), prev, res["prev_src"], res["live"])
 	fmt.Printf("   label=%v\n", res["label"])
 	if len(pts) > 0 {
 		fmt.Printf("   首=%v 末=%v\n", pts[0], pts[len(pts)-1])
@@ -648,7 +678,7 @@ func probePromo(es *api.EngineSource) {
 	fmt.Printf("---- 晋级率这条链（同步扫全市场，可能要几分钟）----\n%s\n", string(b))
 }
 
-// probeTrendKline 核「概念100日走势」页右侧那张日K 与选中的概念通不通：
+// probeTrendKline 核「板块走势」页右侧那张日K 与选中的板块通不通：
 // 概念的指数代码在**行上的哪个键**、拿它去 ChartDay 能不能取到根数。
 //
 // 2026-12-01 的现场：界面读的是 `row["index"]`，而走势行的指数代码在契约里叫 `code`
@@ -656,14 +686,14 @@ func probePromo(es *api.EngineSource) {
 // ⇒ 每一行都算出空代码 ⇒ 日K 一次都没请求 ⇒ 界面写「没有日K」。所以这里两版都打出来。
 func probeTrendKline(es *api.EngineSource, n int) {
 	if es.App == nil {
-		fmt.Println("概念日K 核实：App 没接上（--probe-minute 这条需要引擎+App）")
+		fmt.Println("板块日K 核实：App 没接上（--probe-minute 这条需要引擎+App）")
 		return
 	}
 	list := es.App.BlockTrend(100, "auto", true)
 	if n > len(list) {
 		n = len(list)
 	}
-	fmt.Printf("---- 概念100日走势 %d 行，核前 %d 行的日K ----\n", len(list), n)
+	fmt.Printf("---- 板块走势 %d 行，核前 %d 行的日K ----\n", len(list), n)
 	missKey, zeroBars := 0, 0
 	for i, r := range list {
 		if i >= n {
@@ -738,6 +768,19 @@ func runOnce(app *api.App, src api.Source, csvPath, dump, panels, view string) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	// 当日候选扫描没取全（2026-12-02 盘后实测：第一拍撞上半死的会话，5,585 只一只都没回，
+	// 表里只剩 8 行）⇒ 别急着 dump：轮末已经换过会话，再等一轮把全市场五档重来一遍。
+	// 不等就会把「站点抽风」误读成「今天只有 8 只涨停」。
+	if st := src.Status(); st["cand_ok"] == false {
+		fmt.Printf("--once：当日候选扫描没取全（rows=%v）⇒ 再等一轮重试（最多 3 分钟）\n", st["rows"])
+		for i := 0; i < 360; i++ {
+			time.Sleep(500 * time.Millisecond)
+			if st2 := src.Status(); st2["cand_ok"] != false {
+				fmt.Printf("--once：这一轮取到了（rows=%v）\n", st2["rows"])
+				break
+			}
+		}
+	}
 	src.SetMode("off")
 	rows := src.Rows()
 	st := src.Status()
@@ -806,7 +849,7 @@ func runOnce(app *api.App, src api.Source, csvPath, dump, panels, view string) {
 		}
 	}
 	if view != "" {
-		// 显示口径落盘（internal/present）：周期 20 日 / 概念日K 100 日，与界面上的默认勾选一致。
+		// 显示口径落盘（internal/present）：周期 20 日 / 板块日K 100 日，与界面上的默认勾选一致。
 		// 换 UI 前后各跑一次，diff 这两个 JSON 就知道「界面显示成什么样」变没变。
 		if err := api.DumpView(app, view, 20, 100, "auto", true); err != nil {
 			log.Printf("写 --dump-view 失败：%v", err)

@@ -1,9 +1,9 @@
 ﻿# 编译两个 exe（控制台版 + 无窗口版）。必须 -tags production。
 # 版本号在编译期注入 `main.version`（源码直接 go build 得到的是 "dev"，这样分发包里 --version 说得清）。
-# 用法： powershell -File scripts\build.ps1 [-GoRoot C:\go127\go] [-Version 0.1]
+# 用法： powershell -File scripts\build.ps1 [-GoRoot C:\go127\go] [-Version 0.11]
 param(
   [string]$GoRoot = 'C:\go127\go',
-  [string]$Version = '0.1'
+  [string]$Version = '0.11'
 )
 
 $ErrorActionPreference = 'Stop'

@@ -5,9 +5,11 @@ package api
 //
 //	HotBlocks(kind)             = zt_gui.py:293-309（榜单只数当日 sealed 行）
 //	                            + zt_gui.py:1983-1998 render_hot（代表个股按封单）
-//	BlockTrend(days,src,online) = zt_gui.py:1255-1291 reload_trend（名单=热度榜 concept 前 25）
+//	                            kind=concept|style|industry；未知档给空表（不"当概念兜底"）
+//	BlockTrend(days,src,online) = zt_gui.py:1255-1291 reload_trend
+//	                            （名单 2026-12-02 起 = 三档热度榜各前 25 合并，输出按今日% 降序）
 //	                            + block_trend.block_kline / trend_stats（internal/trend 已移植）
-//	BlockMinute(name,date)      = block_trend.block_minute + minute_stats（block_trend.py:542/572）
+//	BlockMinute(name,date,kind) = block_trend.block_minute + minute_stats（block_trend.py:542/572）
 //
 // 这里只负责「契约形态 + 并发保护 + 空态 + 东财取数的注入」，不重算任何口径：
 // 日K/分时/统计全部走 internal/trend（block_trend.py 的移植），
@@ -35,14 +37,42 @@ import (
 	"dingpan/internal/trend"
 )
 
-// TrendProvider 能出「板块热度 / 概念100日走势 / 板块分时」的取数器。
+// 板块的三种口径（热度榜的 kind、走势页名单里的 Kind、界面子页按钮都吃这一组）。
+//
+//	concept  = 通达信概念板块（GN，269 个，指数码 880xxx，一只股票可挂多个）
+//	style    = 通达信风格板块（FG，161 个，指数码 880xxx，同样多对多；实测 3 个没有指数码）
+//	industry = 通达信行业·**二级**（tdxhy.cfg 里**每股只有一条**，指数码 881xxx；
+//	           层级只有一个真源：`blocks.hyLevelRunes`。2026-12-02 从三级（细分，349 个名）改成
+//	           二级（128 个名）——涨停列表的 `tdx_industry` 列与这一档是同一个出口，一起换）
+//
+// 行业与概念/风格不可混着比：行业互斥 ⇒ 各组涨停家数相加 = 当日封板只数，
+// 概念/风格可重叠 ⇒ 相加会远超封板只数。实测 2026-12-01（三级口径、71 只封板）：行业 58 组、最大组 4 只。
+const (
+	KindConcept  = "concept"
+	KindStyle    = "style"
+	KindIndustry = "industry"
+)
+
+// hotKinds 快照/名单/界面都要按这个顺序处理三档（写死顺序，别拿 map 的遍历序）。
+var hotKinds = []string{KindConcept, KindStyle, KindIndustry}
+
+// hotTopN 每档热度榜的条数上限（Python zt_gui.py:308-309）。
+// 板块走势页的名单就是这三档 × 25 = 最多 75 行，两边必须同一个数。
+const hotTopN = 25
+
+// hyUnlabeled 行业名缺失（tdxhy.cfg 里 79 只没有行业名）时归的桶。
+// 不归桶的话 Σcnt 会小于当日封板只数，却又没人解释差在哪。
+const hyUnlabeled = "（未标行业）"
+
+// TrendProvider 能出「板块热度 / 板块走势 / 板块分时」的取数器。
 type TrendProvider interface {
-	// HotBlocks 板块热度表；kind = concept|style。空态 → 空数组。
+	// HotBlocks 板块热度表；kind = concept|style|industry。空态或未知 kind → 空数组。
 	HotBlocks(kind string) []map[string]any
-	// BlockTrend 概念100日走势（名单取热度榜 concept 前 25，顺序=榜单顺序）。
+	// BlockTrend 板块走势（名单=三档热度榜各前 25，合并后由 present 按今日% 排）。
 	BlockTrend(days int, src string, online bool) []map[string]any
-	// BlockMinute 板块指数分时；取不到 → nil（Python block_minute 返回 None）。
-	BlockMinute(name string, date int) map[string]any
+	// BlockMinute 板块指数分时；kind 决定去概念/风格/行业哪张表里找指数码，
+	// 传空按 concept（老调用与回放夹具）。取不到 → nil（Python block_minute 返回 None）。
+	BlockMinute(name string, date int, kind string) map[string]any
 }
 
 var (
@@ -184,17 +214,29 @@ func hotRowsMaps(rows []map[string]any) []hotRow {
 	return out
 }
 
-// blockNames 榜单键对应的全列表（concept_all / style_all）。
-func blockNames(b engine.Blocks, style bool) []string {
-	if style {
+// blockNamesFor 榜单键对应的板块名列表，按 kind 三查：
+//   - concept → `ConceptAll`、style → `StyleAll`（都是全列表，不是行上那列已截断的显示值）；
+//   - industry → `Industry` 单值包成一条（行业是**一对一**，见 hotKinds 注释），空/'-' 归 hyUnlabeled；
+//   - 其它 kind → nil（**不再回退成概念榜**，见 buildHotBlocks）。
+func blockNamesFor(b engine.Blocks, kind string) []string {
+	switch kind {
+	case KindConcept:
+		return b.ConceptAll
+	case KindStyle:
 		return b.StyleAll
+	case KindIndustry:
+		nm := strings.TrimSpace(b.Industry)
+		if nm == "" || nm == "-" {
+			return []string{hyUnlabeled}
+		}
+		return []string{nm}
 	}
-	return b.ConceptAll
+	return nil
 }
 
 // buildHotBlocks 板块热度表：
 //
-//	cnt   —— 当日 **status=='sealed'** 的行，按 blocks_of(code) 的 concept_all/style_all
+//	cnt   —— 当日 **status=='sealed'** 的行，按 blocks_of(code) 的 concept_all/style_all/industry
 //	           去重后计数（zt_gui.py:293-300），排序 (-cnt, name) 取前 25（:308-309）。
 //	codes —— **与 cnt 同一个集合**里按 seal_amount 降序取前 6，拼成 `名称(fmt_amt(seal))`、
 //	           空格连接；seal 为 0 时只写名称。
@@ -212,8 +254,16 @@ func blockNames(b engine.Blocks, style bool) []string {
 // 热度榜排的就是封板只数，代表个股与它同一集合才对得上；炸板行封单为 0，列在那儿只会让人
 // 误以为它也算进热度。对拍侧：golden 的 `hot.*.codes` 会与本实现不一致，需重生成夹具或
 // 登记成有意偏离列（见 docs/GO_迁移结果.md §16）。
+//
+// 2026-12-02 加第三档 industry（通达信行业·二级）并把 kind 改成显式三查。以前这里是
+// `style := kind == "style"`，**任何别的 kind 都当概念**：界面多点一个按钮就会静默拿到概念榜，
+// 有数据、画得出来、像素用例全绿，其实一档都不是那个口径。现在未知 kind 直接给空表。
 func buildHotBlocks(rows []hotRow, bl engine.BlocksProvider, kind string) []map[string]any {
-	style := kind == "style"
+	switch kind {
+	case KindConcept, KindStyle, KindIndustry:
+	default:
+		return []map[string]any{} // 未知档：空表，不是概念榜
+	}
 
 	// 1) 榜单 + 成员：同一个循环、同一个来源（blocks_of 的全列表）⇒ cnt 与 codes 从此对得上。
 	hot := map[string]int{}
@@ -223,7 +273,7 @@ func buildHotBlocks(rows []hotRow, bl engine.BlocksProvider, kind string) []map[
 			if r.Status != "sealed" {
 				continue
 			}
-			for _, nm := range dedupStr(blockNames(bl.BlocksOf(r.Code), style)) {
+			for _, nm := range dedupStr(blockNamesFor(bl.BlocksOf(r.Code), kind)) {
 				hot[nm]++
 				byname[nm] = append(byname[nm], r)
 			}
@@ -243,8 +293,8 @@ func buildHotBlocks(rows []hotRow, bl engine.BlocksProvider, kind string) []map[
 		}
 		return pairs[i].name < pairs[j].name // Python key=(-cnt, name)：UTF-8 字节序=码点序
 	})
-	if len(pairs) > 25 {
-		pairs = pairs[:25]
+	if len(pairs) > hotTopN {
+		pairs = pairs[:hotTopN] // Python zt_gui.py:308-309：每档只留前 25
 	}
 
 	// 2) 代表个股：按封单降序取前 6（成员就是上面那一份，不再反解显示列）
@@ -338,11 +388,20 @@ func memoSet(key string, v any) {
 	trendMemoMu.Unlock()
 }
 
-// trendName 热度榜里的一个概念（名单顺序=榜单顺序，zt_gui.py:1256）。
+// trendName 热度榜里的一个板块（名单顺序=榜单顺序，zt_gui.py:1256）。
+// Kind 决定去哪张表找指数码（概念 880xxx / 风格 880xxx / 行业 881xxx），也进 memo 键。
 type trendName struct {
 	Name string
 	Cnt  int
+	Kind string
 }
+
+// TrendRowKey 板块走势页里一行的**身份**：`kind|板块名`。
+// 为什么不用 name：合并三档后名字会撞——实测「聚氨酯」「跨境电商」「燃料电池」
+// 同时是概念板块名和行业板块名，两张表并存时用 name 当主键，后写入的那行会顶掉前一行
+// （present.Grid 用 map[key] 存行、order 里却留了两把同名键，选中/增量刷新都会串）。
+// 界面（热度页双击跳转、Wails 的 Table key）都用这个函数拼，别各自造。
+func TrendRowKey(kind, name string) string { return kind + "|" + name }
 
 // EMBoardSource 东财板块日K/概念表的注入点（nil = 没有东财这一档；测试可塞夹具）。
 // 只在 src=='em' 或「7709 与本机都没取到」时被调用，与 Python 的降级顺序一致。
@@ -376,7 +435,7 @@ func (tc *trendCache) save() {
 	tc.dirty = false
 }
 
-// trendSpec 一次「概念100日走势 / 板块分时」的全部输入。抽出来是为了离线对拍：
+// trendSpec 一次「板块走势 / 板块分时」的全部输入。抽出来是为了离线对拍：
 // Cli/EM 换成夹具回放就不联网，其余口径一模一样走 internal/trend。
 type trendSpec struct {
 	Names  []trendName
@@ -483,6 +542,20 @@ func installTrendFallback() {
 	})
 }
 
+// normalizeKind 把「没带档位」的老调用归到概念档 —— 与 `trend.IndexCodeOf`、
+// `present.TrendRows` 同一个兜底口径，三处必须一致（2026-12-02 api-tests 报出来：
+// 只有 kline 那条没归，结果 kind 传空时东财兜底整条被关掉、key 还会拼成 `|聚氨酯`）。
+//
+// **未知的档位不归一**（`heat`、`foo` 原样往下传）：那正是这次要杀的错法 ——
+// `buildHotBlocks` 以前把非 `style` 一律当 concept，界面多点一个按钮就静默拿到概念榜。
+// 空串是有意的向后兼容，不是"认不出来就当概念"。
+func normalizeKind(kind string) string {
+	if k := strings.TrimSpace(kind); k != "" {
+		return k
+	}
+	return KindConcept
+}
+
 func buildBlockTrend(sp trendSpec) []map[string]any {
 	installTrendFallback()
 	// 7709 日K 落盘这层（§1.3-8）：第一次用到把盘上那份读回来当种子，
@@ -509,26 +582,73 @@ func buildBlockTrend(sp trendSpec) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(sp.Names))
 	for _, n := range sp.Names {
-		got, ok := runBlockKline(n.Name, days, src, sp, cli, target)
+		kind := normalizeKind(n.Kind)
+		got, ok := runBlockKline(kind, n.Name, days, src, sp, cli, target)
 		if !ok {
 			continue
 		}
 		// 别在 memo 里的那张 map 上加键：copy 一份再补 cnt/s（bars 切片共享，不复制）。
-		row := make(map[string]any, len(got)+2)
+		row := make(map[string]any, len(got)+4)
 		for k, v := range got {
 			row[k] = v
 		}
 		row["cnt"] = n.Cnt
+		row["kind"] = kind
+		// 界面身份：合并三档后 name 不再唯一（聚氨酯/跨境电商/燃料电池 既是概念名也是行业名），
+		// Grid/Table 的主键换成这一列，见 present.TrendColumns 与 api.TrendRowKey。
+		row["key"] = TrendRowKey(kind, n.Name)
 		row["s"] = trend.TrendStats(barsToAny(row["bars"]))
 		out = append(out, row)
 	}
+	sortTrendRowsByToday(out)
 	return out
+}
+
+// sortTrendRowsByToday 把合并出来的板块行按**当日涨幅降序**排（2026-12-02 用户要求：
+// 概念/风格/行业放一张表里按涨幅排）。排在**后端**、不排在界面：
+//   - MyGo 口的 Grid 本来就带着 `present.TrendDefaultSort`（今日% 降序），这里排完它再排一遍是幂等的；
+//   - Wails 回滚口没有前端排序（`ViewCells` 明确不排序，Python 旧口也从不排）——名单若是
+//     concept→style→industry 三段拼接，滚回那个口就等于没满足用户点名的那条要求。
+//
+// 缺 `s.today` 的行排最后，并且用 **Stable**：同值/都缺数的行保持取数顺序（concept→style→industry），
+// 日志与夹具因此确定。
+func sortTrendRowsByToday(rows []map[string]any) {
+	todayOf := func(r map[string]any) (float64, bool) {
+		s, ok := r["s"].(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		switch v := s["today"].(type) {
+		case float64:
+			return v, true
+		case int:
+			return float64(v), true
+		case string:
+			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			return f, err == nil
+		}
+		return 0, false
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, aok := todayOf(rows[i])
+		b, bok := todayOf(rows[j])
+		if aok != bok {
+			return aok // 有数的排在缺数的前面
+		}
+		return a > b
+	})
 }
 
 // runBlockKline 调一次 trend.BlockKline（外面套 Python 的 TTL memo）。需要走东财时，
 // 先把概念表/板块日K 喂进缓存（Python em_bars 自带缓存，键 '<code>:<days>'，这里同构）。
-func runBlockKline(name string, days int, src string, sp trendSpec,
+//
+// kind 进 memo 键：「聚氨酯」既是概念名也是行业名（实测三组同名：聚氨酯/跨境电商/燃料电池），
+// 不带 kind 这两行会共用一份日K，第二行拿到的是第一行的指数码。
+// 东财兜底**只对概念有效**：东财没有风格板块这套分类，行业又是另一套名（hybk 短名/f100 带 Ⅱ），
+// 风格与行业宁可这行缺失（note 里点名），也不要被近似匹配顶成一个不相干的板块。
+func runBlockKline(kind, name string, days int, src string, sp trendSpec,
 	cli trend.BarsClient, target *int) (map[string]any, bool) {
+	kind = normalizeKind(kind) // 空档=概念（与 buildBlockTrend/trend 侧同一兜底）
 	today := time.Now().Format("20060102")
 	targetStr := today
 	if target != nil {
@@ -538,22 +658,23 @@ func runBlockKline(name string, days int, src string, sp trendSpec,
 	if targetStr == today {
 		ttl = 300 * time.Second // block_trend.py:636
 	}
-	key := fmt.Sprintf("kl|%s|%d|%s|%s|%v|%s", name, days, src, targetStr, sp.Online, today)
+	key := fmt.Sprintf("kl|%s|%s|%d|%s|%s|%v|%s", kind, name, days, src, targetStr, sp.Online, today)
 	if hit, ok := memoGet(key, ttl); ok {
 		m, _ := hit.(map[string]any)
 		return m, m != nil
 	}
 	opts := trend.KlineOpts{
-		Name: name, Days: days, Src: src, Data: sp.Data,
+		Kind: kind, Name: name, Days: days, Src: src, Data: sp.Data,
 		Online: sp.Online && cli != nil, Target: target,
 		Cli: cli, Cache: cacheOf(sp.Cache),
 	}
+	emOK := kind == KindConcept // 见函数头：风格/行业不走东财那条退路
 	// src='em'：只走东财（Python 的第三档）
-	if src == "em" {
+	if src == "em" && emOK {
 		warmEM(name, days, sp)
 	}
 	got, ok := trend.BlockKline(opts)
-	if !ok && src != "em" && sp.EM != nil {
+	if !ok && src != "em" && sp.EM != nil && emOK {
 		// 7709 在线没取到 → 补一次东财再走一遍（本机 vipdoc 档已按要求撤掉，不再有第三条退路）
 		if warmEM(name, days, sp) {
 			got, ok = trend.BlockKline(opts)
@@ -652,7 +773,11 @@ func barsToAny(v any) []any {
 // buildBlockMinute block_minute（block_trend.py:572）：7709 0x0fb4 + 昨收回落在线K线。
 // 键名只留 Python 原样：name/code/date/points/prev/prev_src/stats/label/live
 // （API.md §4.1 已统一到 `stats`；charts.js 里是 `m.s || m.stats`，兼容）。
-func buildBlockMinute(name string, date int, sp trendSpec) map[string]any {
+//
+// kind 决定去概念/风格/行业哪张表找指数码（880xxx / 881xxx），并进 memo 键——
+// 「聚氨酯」同时是概念名和行业名，不带 kind 这两行会共用一份分时。
+func buildBlockMinute(name string, date int, kind string, sp trendSpec) map[string]any {
+	kind = normalizeKind(kind) // 老调用与回放夹具：空档=概念，与改名前行为一致（memo 键也吃归一后的）
 	installTrendFallback()
 	// `BlockMinute` 为了定昨收/最近交易日也要发一次 0x052d（`TdxBars(code,12,…)`），
 	// 所以这侧同样接落盘那层：读回当种子（12 根吃 100 根的尾部，0 请求），取到的写回去。
@@ -660,7 +785,7 @@ func buildBlockMinute(name string, date int, sp trendSpec) map[string]any {
 	defer saveBarsDisk(sp, sp.Log)
 	c := cacheOf(sp.Cache)
 	opts := trend.MinuteOpts{
-		Name: name, Data: sp.Data, Market: 1, Cache: c, Cli: sp.Cli,
+		Name: name, Kind: kind, Data: sp.Data, Market: 1, Cache: c, Cli: sp.Cli,
 	}
 	if date != 0 {
 		d := date
@@ -679,7 +804,7 @@ func buildBlockMinute(name string, date int, sp trendSpec) map[string]any {
 		// `trend.MinuteSettled`：当日已过 15:05（或历史日）→ 永久，不再重取。
 		ttl = 30 * time.Second
 	}
-	memoKey := "min|" + name + "|" + dStr
+	memoKey := "min|" + kind + "|" + name + "|" + dStr
 	if hit, ok := memoGet(memoKey, ttl); ok {
 		if m, _ := hit.(map[string]any); m != nil {
 			return m
@@ -687,7 +812,7 @@ func buildBlockMinute(name string, date int, sp trendSpec) map[string]any {
 	}
 	key := ""
 	if sp.Cache != nil {
-		if code := indexCodeOf(sp, name); code != "" {
+		if code := indexCodeOf(sp, name, kind); code != "" {
 			key = minuteKey(code, date)
 		}
 	}
@@ -705,16 +830,10 @@ func buildBlockMinute(name string, date int, sp trendSpec) map[string]any {
 	return got
 }
 
-// indexCodeOf 概念名 → 880xxx（只给缓存键用；取数路径里 trend 自己会再取一次）。
-func indexCodeOf(sp trendSpec, name string) string {
-	d := sp.Data
-	if d == nil {
-		return ""
-	}
-	if m, ok := d.Blocks["GN"][name]; ok {
-		return m.Index
-	}
-	return ""
+// indexCodeOf 板块名 → 指数代码（概念/风格 880xxx、行业 881xxx），只给分时缓存键用；
+// 取数路径里 trend 自己会再取一次。真正的查表在 trend.IndexCodeOf（一处真相）。
+func indexCodeOf(sp trendSpec, name string, kind string) string {
+	return trend.IndexCodeOf(sp.Data, kind, name)
 }
 
 // ---------------- 缓存文件（Python block_trend_cache.json） ----------------
@@ -806,12 +925,12 @@ func (s *EngineSource) trendInputs() (trendSpec, bool) {
 	return sp, true
 }
 
-// HotBlocks 板块热度表（kind=concept|style）。
+// HotBlocks 板块热度表（kind=concept|style|industry；未知 kind → 空表）。
 //
 // **只读每轮快照**（panes_snapshot.go，对应 Python zt_gui.py:289-317 publish() 里算好的
-// hot_c/hot_s）：绑定里绝不调 `eng.RowsForOutput()` —— Engine 不是并发安全的
-// （monitor.go:111），而 doRound 在扫描 goroutine 里不持锁地改 State 并让 RankHotBlocks
-// 写回行的 concept_blocks/style_blocks。这就是以前 NameMap 那次
+// hot_c/hot_s，2026-12-02 起多算一份行业榜）：绑定里绝不调 `eng.RowsForOutput()` —— Engine
+// 不是并发安全的（monitor.go:111），而 doRound 在扫描 goroutine 里不持锁地改 State 并让
+// RankHotBlocks 写回行的 concept_blocks/style_blocks。这就是以前 NameMap 那次
 // `fatal error: concurrent map read and map write` 的同款形状。
 // 快照还没产生过（没跑过行情）且扫描循环没在跑时，才就地算一次（CLI/测试的单线程路径）。
 func (s *EngineSource) HotBlocks(kind string) []map[string]any {
@@ -839,13 +958,13 @@ func (s *EngineSource) scanLoopRunning() bool {
 
 // ---------------- 每轮快照（Python publish() 同构） ----------------
 
-// hotSnap 一轮末尾算好的热度表 + 概念100日走势要的名单。
+// hotSnap 一轮末尾算好的**三档**热度表 + 板块走势要的合并名单（每档前 25）。
 // 写：只在扫描 goroutine（doRound 末尾的 runPanesSnapshots）；读：绑定 → 必须带锁。
+// 按 kind 存一张 map（而不是三个字段）：漏一档就会退回「非 style 即 concept」那个老坑。
 type hotSnap struct {
-	at      time.Time
-	concept []map[string]any
-	style   []map[string]any
-	names   []trendName
+	at     time.Time
+	tables map[string][]map[string]any // kind → 表；不在 map 里的 kind 读侧拿 nil
+	names  []trendName                 // 三档各前 25 拼起来，顺序 concept→style→industry
 }
 
 var (
@@ -858,7 +977,7 @@ func init() {
 	RegisterPanesSnapshot(panesSnapshotBlocks)
 }
 
-// panesSnapshotBlocks 在扫描 goroutine 内算 concept/style 两份热度表 + 走势名单。
+// panesSnapshotBlocks 在扫描 goroutine 内算 concept/style/industry 三份热度表 + 走势名单。
 // 纯内存（RowsForOutput + blocks 全列表），不取数 ⇒ 启动时先发布一次也安全。
 // 注：代表个股自 2026-12-01 起直接用 `eng.Bl` 的板块**全列表**，不再依赖
 // RowsForOutput 写出的截断显示列（见 buildHotBlocks 那段）。
@@ -867,35 +986,38 @@ func panesSnapshotBlocks(_ *EngineSource, eng *engine.Engine) {
 		return
 	}
 	rows := hotRowsTyped(eng.RowsForOutput())
-	concept := buildHotBlocks(rows, eng.Bl, "concept")
-	style := buildHotBlocks(rows, eng.Bl, "style")
-	if concept == nil {
-		concept = []map[string]any{}
+	tables := make(map[string][]map[string]any, len(hotKinds))
+	names := make([]trendName, 0, len(hotKinds)*hotTopN)
+	for _, kind := range hotKinds {
+		tbl := buildHotBlocks(rows, eng.Bl, kind)
+		if tbl == nil {
+			tbl = []map[string]any{}
+		}
+		tables[kind] = tbl
+		names = append(names, trendNamesFromHot(tbl, kind)...)
 	}
-	if style == nil {
-		style = []map[string]any{}
-	}
-	sn := &hotSnap{at: time.Now(), concept: concept, style: style,
-		names: trendNamesFromHot(concept)}
+	sn := &hotSnap{at: time.Now(), tables: tables, names: names}
 	hotSnapMu.Lock()
 	hotSnapV = sn
 	hotSnapMu.Unlock()
 }
 
-// hotSnapRows 读快照里的一份表（kind=concept|style）。没快照 → nil。
+// hotSnapRows 读快照里的一份表（kind=concept|style|industry）。
+// 没快照 → nil；kind 不在快照里 → 也 nil（绑定据此给空表，不会拿概念榜顶包）。
 func hotSnapRows(kind string) []map[string]any {
 	hotSnapMu.Lock()
 	defer hotSnapMu.Unlock()
 	if hotSnapV == nil {
 		return nil
 	}
-	if kind == "style" {
-		return append([]map[string]any(nil), hotSnapV.style...)
+	tbl, ok := hotSnapV.tables[kind]
+	if !ok {
+		return nil
 	}
-	return append([]map[string]any(nil), hotSnapV.concept...)
+	return append([]map[string]any(nil), tbl...)
 }
 
-// hotSnapNames 读快照里的概念名单（热度榜 concept 前 25，顺序=榜单顺序）。
+// hotSnapNames 读快照里的走势名单（三档热度榜各前 25 拼起来，顺序 concept→style→industry）。
 func hotSnapNames() []trendName {
 	hotSnapMu.Lock()
 	defer hotSnapMu.Unlock()
@@ -905,13 +1027,17 @@ func hotSnapNames() []trendName {
 	return append([]trendName(nil), hotSnapV.names...)
 }
 
-// BlockTrend 概念100日K（名单=热度榜 concept 前 25，不做二次排序）。
-// 名单来自快照；取数本身只走 trend/7709/东财，不读 Engine 状态。
+// BlockTrend 板块100日K（名单=三档热度榜各前 25，最多 75 行；不做二次排序，
+// 默认行序由 present.TrendDefaultSort 定：今日% 降序）。
+// 名单来自快照；取数本身只走 trend/7709（只有概念档还留东财兜底），不读 Engine 状态。
 func (s *EngineSource) BlockTrend(days int, src string, online bool) []map[string]any {
 	names := hotSnapNames()
 	if len(names) == 0 {
+		// 单线程路径（CLI/测试）：就地按三档各取一份，顺序与快照一致。
 		if eng := s.engine(); eng != nil && !s.scanLoopRunning() {
-			names = trendNamesFromHot(s.HotBlocks("concept"))
+			for _, kind := range hotKinds {
+				names = append(names, trendNamesFromHot(s.HotBlocks(kind), kind)...)
+			}
 		}
 	}
 	if len(names) == 0 {
@@ -937,8 +1063,8 @@ func (s *EngineSource) BlockTrend(days int, src string, online bool) []map[strin
 	return res
 }
 
-// trendNamesFromHot 热度榜前 25 → 走势名单（顺序保持榜单顺序）。
-func trendNamesFromHot(hot []map[string]any) []trendName {
+// trendNamesFromHot 一份热度榜（前 25）→ 走势名单，每项打上 kind（顺序保持榜单顺序）。
+func trendNamesFromHot(hot []map[string]any, kind string) []trendName {
 	out := make([]trendName, 0, len(hot))
 	for _, r := range hot {
 		nm, _ := r["name"].(string)
@@ -946,13 +1072,14 @@ func trendNamesFromHot(hot []map[string]any) []trendName {
 			continue
 		}
 		cnt, _ := pyFloat(r["cnt"])
-		out = append(out, trendName{Name: nm, Cnt: int(cnt)})
+		out = append(out, trendName{Name: nm, Cnt: int(cnt), Kind: kind})
 	}
 	return out
 }
 
-// BlockMinute 板块指数分时（7709 0x0fb4）。取不到 → nil（Python 返回 None）。
-func (s *EngineSource) BlockMinute(name string, date int) map[string]any {
+// BlockMinute 板块指数分时（7709 0x0fb4）。kind=concept|style|industry（空按 concept）；
+// 取不到 → nil（Python 返回 None）。
+func (s *EngineSource) BlockMinute(name string, date int, kind string) map[string]any {
 	if strings.TrimSpace(name) == "" {
 		return nil
 	}
@@ -962,7 +1089,7 @@ func (s *EngineSource) BlockMinute(name string, date int) map[string]any {
 	}
 	trendNetMu.Lock()
 	defer trendNetMu.Unlock()
-	res := buildBlockMinute(name, date, sp)
+	res := buildBlockMinute(name, date, kind, sp)
 	if sp.Cache != nil {
 		sp.Cache.save()
 	}
@@ -971,7 +1098,8 @@ func (s *EngineSource) BlockMinute(name string, date int) map[string]any {
 
 // ---------------- App 绑定（前端 window.go.api.App.*） ----------------
 
-// HotBlocks 板块热度表：前 25 行 {name,cnt,codes}。
+// HotBlocks 板块热度表：每档前 25 行 {name,cnt,codes}，kind=concept|style|industry。
+// 未知 kind → 空表（不是概念榜）。
 func (a *App) HotBlocks(kind string) []map[string]any {
 	if p := a.trendProvider(); p != nil {
 		if v := p.HotBlocks(kind); v != nil {
@@ -981,7 +1109,8 @@ func (a *App) HotBlocks(kind string) []map[string]any {
 	return []map[string]any{}
 }
 
-// BlockTrend 概念100日走势：{name,cnt,label,src,via,code,how,range,live,note,bars,s}。
+// BlockTrend 板块走势（概念/风格/行业三档各前 25 合并）：
+// {key,kind,name,cnt,label,src,via,code,how,range,live,note,bars,s}。
 func (a *App) BlockTrend(days int, src string, online bool) []map[string]any {
 	if p := a.trendProvider(); p != nil {
 		if v := p.BlockTrend(days, src, online); v != nil {
@@ -991,10 +1120,11 @@ func (a *App) BlockTrend(days int, src string, online bool) []map[string]any {
 	return []map[string]any{}
 }
 
-// BlockMinute 板块当日分时；取不到返回 nil（前端与 Python 一样按「取不到」处理）。
-func (a *App) BlockMinute(name string, date int) map[string]any {
+// BlockMinute 板块当日分时；kind=concept|style|industry（空按 concept）；
+// 取不到返回 nil（前端与 Python 一样按「取不到」处理）。
+func (a *App) BlockMinute(name string, date int, kind string) map[string]any {
 	if p := a.trendProvider(); p != nil {
-		return p.BlockMinute(name, date)
+		return p.BlockMinute(name, date, kind)
 	}
 	return nil
 }
@@ -1037,5 +1167,5 @@ var (
 	_ TrendProvider                                  = (*EngineSource)(nil)
 	_ func(*App, string) []map[string]any            = (*App).HotBlocks
 	_ func(*App, int, string, bool) []map[string]any = (*App).BlockTrend
-	_ func(*App, string, int) map[string]any         = (*App).BlockMinute
+	_ func(*App, string, int, string) map[string]any = (*App).BlockMinute
 )

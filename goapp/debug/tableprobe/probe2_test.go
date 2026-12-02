@@ -151,7 +151,7 @@ func TestProbeFixtureFrames(t *testing.T) {
 		th := c.Theme()
 		ui.Column(c).Fill().Gap(0).Background(th.Background).Children(func() {
 			ui.Row(c).Gap(6).Padding(8, 6).Children(func() {
-				for i, name := range []string{"涨停列表", "晋级率曲线", "板块热度", "概念100日走势", "周期相位", "辨识度·信号", "情绪温度", "事件流", "日志"} {
+				for i, name := range []string{"涨停列表", "晋级率曲线", "板块热度", "板块走势", "周期相位", "辨识度·信号", "情绪温度", "事件流", "日志"} {
 					if i == 0 {
 						ui.PrimaryButton(c, name)
 					} else {

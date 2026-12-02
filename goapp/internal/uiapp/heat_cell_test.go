@@ -76,9 +76,9 @@ func TestTrendGridDefaultsToTodayDesc(t *testing.T) {
 		t.Errorf("界面那份走势表的排序 = (%q,asc=%v)，没继承默认序", m.trendGrid.SortKey, m.trendGrid.SortAsc)
 	}
 	m.trendGrid.SetAll([]present.Row{
-		{"name": "弱", "td": "-3.00"},
-		{"name": "中", "td": "+1.20"},
-		{"name": "强", "td": "+10.50"},
+		{"key": "concept|弱", "kind": "concept", "name": "弱", "td": "-3.00"},
+		{"key": "concept|中", "kind": "concept", "name": "中", "td": "+1.20"},
+		{"key": "concept|强", "kind": "concept", "name": "强", "td": "+10.50"},
 	})
 	var got []string
 	for _, r := range m.trendGrid.Rows() {
@@ -90,14 +90,45 @@ func TestTrendGridDefaultsToTodayDesc(t *testing.T) {
 	}
 }
 
+// TestTrendGridKeyKeepsSameNameApart 走势表的行主键是 `类型|板块名`，不是 name。
+// 现场（三级口径那天的实测宇宙）：「聚氨酯」「跨境电商」「燃料电池」三个名字**同时**是
+// 概念板块名和行业板块名。合并三档后若还用 name 当键，present.Grid 的 map[key] 会被
+// 后写入那行顶掉、而 order 里留着两把同名键 —— 表里看着有两行，选中/增量刷新全是错的。
+func TestTrendGridKeyKeepsSameNameApart(t *testing.T) {
+	g := api.ViewGrid("trend")
+	if g == nil {
+		t.Fatal("api.ViewGrid(\"trend\") 给了 nil")
+	}
+	if g.Key != "key" {
+		t.Fatalf("走势表主键应为 key（类型|板块名），实为 %q", g.Key)
+	}
+	g.SetAll([]present.Row{
+		{"key": api.TrendRowKey("concept", "聚氨酯"), "kind": "concept", "name": "聚氨酯", "td": "+3.00"},
+		{"key": api.TrendRowKey("industry", "聚氨酯"), "kind": "industry", "name": "聚氨酯", "td": "+1.00"},
+	})
+	if g.Count() != 2 {
+		t.Fatalf("同名跨档应有两行，实得 %d（key 又撞回 name 了）", g.Count())
+	}
+	rows := g.Rows()
+	if present.Str(rows[0]["kind"]) != "concept" || present.Str(rows[1]["kind"]) != "industry" {
+		t.Errorf("两行被混成同一行：row0.kind=%q row1.kind=%q", rows[0]["kind"], rows[1]["kind"])
+	}
+	// 选中一条不能把另一条也带走（图表取的就是选中那一行的 code/kind）。
+	g.Select(api.TrendRowKey("industry", "聚氨酯"))
+	sel := g.Selected()
+	if sel == nil || present.Str(sel["kind"]) != "industry" {
+		t.Errorf("按 key 选中行业那一行没生效：%+v", sel)
+	}
+}
+
 // TestTrendDiagLineReportsSort 界面底部那行排障小字必须说实话：走势页 排序=td ↑=false。
 // （默认序挂在 Grid 上、列头又不可点，光看列头箭头是看不出这页按什么排的。）
 func TestTrendDiagLineReportsSort(t *testing.T) {
 	u := &uiRuntime{m: newModel(nil, nil)}
 	u.m.tab = tabIndexOf(u.m, tabTrend)
 	u.m.trendGrid.SetAll([]present.Row{
-		{"name": "弱", "td": "-3.00"},
-		{"name": "强", "td": "+10.50"},
+		{"key": "concept|弱", "kind": "concept", "name": "弱", "td": "-3.00"},
+		{"key": "concept|强", "kind": "concept", "name": "强", "td": "+10.50"},
 	})
 	line := u.diagLine()
 	t.Logf("排障小字：%s", line)

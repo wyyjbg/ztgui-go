@@ -54,9 +54,11 @@ const BarsCacheFile = "trend_bars_cache.json"
 const BarsCacheVer = "v1"
 
 const (
-	// barsDiskMaxRecords 兜底上限：界面上真正会走这条路的是热度榜前 25 个概念 +
-	// 偶尔点开的其它概念；`ChartDay` 的「回看」档最多 250 根。400 条 × ~10 KB ≈ 4 MB 封顶。
-	barsDiskMaxRecords = 400
+	// barsDiskMaxRecords 兜底上限。界面上走这条路的是**三档热度榜各前 25**（概念/风格/行业
+	// = 最多 75 个板块）+ 偶尔点开的其它板块；盘中热度榜会轮换，一天下来 distinct 码很容易过百。
+	// 2026-12-02 走势页从 25 个概念扩成 75 个板块时把 400 提到 600（600 × ~12 KB ≈ 7 MB 封顶），
+	// 免得轮换几天就把最旧的挤出去、重启又得整段重取。
+	barsDiskMaxRecords = 600
 	// barsDiskMaxBars 单条根数上限（合并「复盘不同日期」取回来的窗口时会增长，钳在这里）。
 	barsDiskMaxBars = 260
 )

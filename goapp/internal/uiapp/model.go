@@ -55,11 +55,11 @@ type Model struct {
 	selectAnnounced     bool
 
 	// 页签内的控件（旧口都有，缺一个现场就会问「控件呢」）
-	hotKind        string // 板块热度：concept | style 单选（index.html:78-80）
+	hotKind        string // 板块热度：concept | style | industry 单选（三个子页按钮，index.html:78-81）
 	hotKindFetched string // 已经取过的是哪一档（切换档位要立刻重取，不能等 TTL）
 	promoShowSmall bool   // 晋级率：显示小样本档位（昨日<3 只），默认不勾
 	promoRightAxis bool   // 晋级率：右轴「当日涨停家数」，默认勾
-	trendDays      int    // 概念100日走势：回看 60/100/180/250（默认 100）
+	trendDays      int    // 板块走势：回看 60/100/180/250（默认 100）
 	trendDaysLabel string // 下拉绑的是字符串，改回天数要过一遍（见 trendDaysOf）
 	trendSrc       string // auto / tdx7709 / em
 	trendOnline    bool   // 联网复选（默认勾）
@@ -91,9 +91,15 @@ type Model struct {
 	ident     []map[string]any
 	tempRows  []map[string]any
 
-	// ---- 板块热度 / 概念100日走势 ----
-	hotGrid   *present.Grid
-	hotAt     time.Time
+	// ---- 板块热度 / 板块走势 ----
+	hotGrid *present.Grid
+	hotAt   time.Time
+	// hotByKind：三档热度榜各自最新的一份（concept/style/industry）。
+	// 为什么不能只留 hotGrid：hotGrid 装的是**当前显示那一档**，而板块走势页的 60 秒闸门
+	// 比的是「三档合并的热度指纹」——用 hotGrid 算指纹会出现两种错：
+	//   ① 用户在热度页点了行业档，指纹就跟着档位变（虚假变化，白取一轮 75 个板块）；
+	//   ② 行业/风格榜自己变了但当前档是概念，指纹不动（走势页永不重取）。
+	hotByKind map[string][]map[string]any
 	trendGrid *present.Grid
 	trendAt   time.Time
 	trendGate present.TrendGate
@@ -191,6 +197,7 @@ func newModel(app *api.App, hub *push.Hub) *Model {
 		sidePct:        sideSplitDefault,
 		chartPct:       chartSplitDefault,
 		bootAt:         time.Now(),
+		hotByKind:      map[string][]map[string]any{},
 	}
 	m.grid = api.ViewGrid("row")
 	m.phaseGrid = api.ViewGrid("phase")
@@ -203,6 +210,21 @@ func newModel(app *api.App, hub *push.Hub) *Model {
 		m.lists[name] = &listState{lastSel: -1, ls: ui.ListState{RowHeight: 20}}
 	}
 	return m
+}
+
+// hotKinds 热度榜三档的固定顺序（字符串与 api.KindConcept/Style/Industry 同一组）。
+// 界面所有「按档处理」的地方都走这个切片，不要拿 map 的遍历序（那样每拍顺序可能不同，
+// 指纹和 hotKindFetched 都会跟着抖）。
+var hotKinds = []string{api.KindConcept, api.KindStyle, api.KindIndustry}
+
+// hotKeyRows 三档热度榜拼成一份（板块走势页 60 秒闸门的指纹就吃它，见 state.go::tabTrend）。
+// 少一档就少一段字符串 —— 那是「指纹变了、多取一轮」，比「指纹没变、永远不重取」安全。
+func (m *Model) hotKeyRows() []map[string]any {
+	var out []map[string]any
+	for _, kind := range hotKinds {
+		out = append(out, m.hotByKind[kind]...)
+	}
+	return out
 }
 
 // listOf 表名 → 界面侧列表状态。

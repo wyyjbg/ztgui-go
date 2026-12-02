@@ -10,7 +10,7 @@ package blocks
 //   - 测试用 os.ReadFile 把字节读进 `Files`（这是测试数据，不是生产路径；生产只有
 //     `FetchOnlineFiles` 这一条来源，见 blocks.go 顶部注释）；
 //   - 解析走唯一入口 `LoadBlocksFromFiles`；
-//   - 缓存走 `writeCache` + `LoadStaleCache` + `BuildSig`（内容指纹，前缀 `v4:`）。
+//   - 缓存走 `writeCache` + `LoadStaleCache` + `BuildSig`（内容指纹，前缀 `CacheVer:`，当前 v6）。
 //
 // 下面写死的计数与样本都是这份冻结夹具解析出来的实测值（等于给「夹具 → 板块宇宙」这一步
 // 做回归钉）；跨语言金标准仍然在 `testdata/golden/blocks.json`（缺它就没法逐字节对 Python）。
@@ -93,14 +93,14 @@ func TestBlocksFromBundle(t *testing.T) {
 	gotCnt := map[string]any{
 		"FG": len(d.Blocks["FG"]), "GN": len(d.Blocks["GN"]), "ZS": len(d.Blocks["ZS"]),
 		"FG_mapped": len(d.Map["FG"]), "GN_mapped": len(d.Map["GN"]), "ZS_mapped": len(d.Map["ZS"]),
-		"hy": len(d.Hy), "hy_order": len(d.HyOrder), "mkt": len(d.Mkt),
+		"hy": len(d.Hy), "hy_order": len(d.HyOrder), "hy_index": len(d.HyIndex), "mkt": len(d.Mkt),
 		"sections": len(d.Sections), "concept_members": len(d.ConceptMembers),
 		"order_fg": len(d.Order["FG"]), "order_gn": len(d.Order["GN"]), "order_zs": len(d.Order["ZS"]),
 	}
 	wantCnt := map[string]any{
 		"FG": 161, "GN": 269, "ZS": 117,
 		"FG_mapped": 5929, "GN_mapped": 5456, "ZS_mapped": 3066,
-		"hy": 5670, "hy_order": 5670, "mkt": 6183,
+		"hy": 5670, "hy_order": 5670, "hy_index": 467, "mkt": 6183,
 		"sections": 547, "concept_members": 268,
 		"order_fg": 161, "order_gn": 269, "order_zs": 117,
 	}
@@ -161,25 +161,59 @@ func TestBlocksFromBundle(t *testing.T) {
 		goldcmp.RequireEqual(t, "concept_members:"+tc.name, goldcmp.Marshal(tc.head), goldcmp.Marshal(list[:5]))
 	}
 
-	// 4) 行业映射（tdxhy.cfg 的**文件顺序**）+ 行业名来自 tdxzs3 的 881xxx 表
+	// 4) 行业映射（tdxhy.cfg 的**文件顺序**）+ 行业名来自 tdxzs3 的 881xxx 表。
+	//    名字取的是**二级**（2026-12-02 起，见 blocks.go 的 hyLevelRunes）：
+	//    X500102（三级=股份制银行）→ 二级=全国性银行；X 列仍是原始三级码，换层级不用重取。
 	hyHead := []any{}
 	for _, code := range d.HyOrder[:8] {
 		e := d.Hy[code]
 		hyHead = append(hyHead, []any{code, e.T, e.X, e.Name})
 	}
 	goldcmp.RequireEqual(t, "hy_head", goldcmp.Marshal([]any{
-		[]any{"000001", "T1001", "X500102", "股份制银行"},
-		[]any{"000002", "T110201", "X530101", "住宅开发"},
-		[]any{"000006", "T110202", "X530101", "住宅开发"},
+		[]any{"000001", "T1001", "X500102", "全国性银行"},
+		[]any{"000002", "T110201", "X530101", "房地产开发"},
+		[]any{"000006", "T110202", "X530101", "房地产开发"},
 		[]any{"000007", "T050105", "X2503", "商业物业经营"},
 		[]any{"000008", "T0703", "X3201", "轨交设备"},
-		[]any{"000009", "T0706", "X300202", "电池化学品"},
-		[]any{"000010", "T110101", "X520202", "园林工程"},
-		[]any{"000011", "T110204", "X530201", "物业管理"},
+		[]any{"000009", "T0706", "X300202", "电池"},
+		[]any{"000010", "T110101", "X520202", "基础建设"},
+		[]any{"000011", "T110204", "X530201", "房产服务"},
 	}), goldcmp.Marshal(hyHead))
-	// 行业名的 6/4/2 位逐级前缀匹配（X2503 只有 4 位行业，仍要能查到名字）
-	if e := d.Hy["600000"]; e.T != "T1001" || e.X != "X500102" || e.Name != "股份制银行" {
-		t.Errorf("Hy[600000]=%+v，希望 股份制银行", e)
+	// 二级名（三级口径下这一只是 股份制银行）。X2503 那种只有 4 位 X 码的照旧查得到。
+	if e := d.Hy["600000"]; e.T != "T1001" || e.X != "X500102" || e.Name != "全国性银行" {
+		t.Errorf("Hy[600000]=%+v，希望 全国性银行（二级）", e)
+	}
+	// 4a2) 全表二级名的人数：128 个二级名，且**每一个都有 881xxx 码**（走势页的行业行不能有空码）。
+	lv2 := map[string]int{}
+	for _, code := range d.HyOrder {
+		if nm := d.Hy[code].Name; nm != "" {
+			lv2[nm]++
+		}
+	}
+	if len(lv2) != 128 {
+		t.Errorf("二级行业名去重 = %d 个，希望 128（本夹具 tdxzs3 的 X+4 行是 128 条）", len(lv2))
+	}
+	// 4b) 行业名 -> 881xxx 指数码（板块走势页取行业指数日K/分时就靠这张表）。
+	//     这些码是 2026-12-02 用 debug/tickprobe 在 7709 上实测过的：881083 昨收 743.34、
+	//     881070 昨收 1166.21，各 240 个分时点，与 880xxx 概念/880xxx 风格同一条 market=1 路径。
+	for name, want := range map[string]string{
+		"全国性银行": "881386", "房地产开发": "881418", "商业物业经营": "881204",
+		"轨交设备": "881293", "电池": "881262", "稀土": "881083", "有色": "881070",
+	} {
+		if got := d.HyIndex[name]; got != want {
+			t.Errorf("HyIndex[%s]=%q，希望 %q", name, got, want)
+		}
+	}
+	// 每个 Hy 里出现过的行业名都必须能查到指数码，否则走势页会拿到 code="" 的行。
+	missing := []string{}
+	for _, code := range d.HyOrder {
+		nm := d.Hy[code].Name
+		if nm != "" && d.HyIndex[nm] == "" {
+			missing = append(missing, code+":"+nm)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("%d 只股票的行业名查不到 881 指数码，例 %v", len(missing), missing[:min(5, len(missing))])
 	}
 
 	// 5) 原始 cfg 行切分（GBK 解码 + Python splitlines + strip + split('|')，含 CRLF 与空列）
@@ -211,9 +245,10 @@ func TestBlocksFromBundle(t *testing.T) {
 	}
 
 	// 7) describe（市场号 / 行业 / 概念 / 风格 / 指数，截断按 maxItems）
+	//    行业这一维自 2026-12-02 起是**二级**：600000 在三级口径下叫 股份制银行，这里必须是 全国性银行。
 	m600000 := Describe("600000", d, 6)
-	if m600000["market"] != "SH" || m600000["industry"] != "股份制银行" {
-		t.Errorf("describe(600000) 市场/行业=%v/%v，希望 SH/股份制银行", m600000["market"], m600000["industry"])
+	if m600000["market"] != "SH" || m600000["industry"] != "全国性银行" {
+		t.Errorf("describe(600000) 市场/行业=%v/%v，希望 SH/全国性银行", m600000["market"], m600000["industry"])
 	}
 	goldcmp.RequireEqual(t, "describe(600000).concept_all", goldcmp.Marshal([]string{"跨境支付CIPS"}),
 		goldcmp.Marshal(m600000["concept_all"]))
@@ -224,11 +259,12 @@ func TestBlocksFromBundle(t *testing.T) {
 		t.Errorf("600000 的指数成员只有 %d 个，这条截断钉子就不成立了", got)
 	}
 	// 只在 tdxhy 里出现（不在任何板块成分）的股票：风格/概念都是 '-'，但行业与市场号必须有
+	// （行业一律**二级**名，括号里是它原来的三级名）
 	for code, want := range map[string][2]string{
-		"605369": {"SH", "医疗耗材"},
-		"920016": {"BJ", "食品助剂"},
-		"001235": {"SZ", "电网自动化"},
-		"688688": {"SH", "产联网综合服务"},
+		"605369": {"SH", "医疗器械"},  //   三级：医疗耗材
+		"920016": {"BJ", "化学制品"},  //   三级：食品助剂
+		"001235": {"SZ", "电网设备"},  //   三级：电网自动化
+		"688688": {"SH", "产业互联网"}, //  三级：产联网综合服务
 	} {
 		m := Describe(code, d, 6)
 		if m["market"] != want[0] || m["industry"] != want[1] {
@@ -239,8 +275,9 @@ func TestBlocksFromBundle(t *testing.T) {
 		}
 	}
 	// tdxhy 的 name 列**是行业名**（引擎因此只用 0x0450 当名字首选）：这条钉子别丢
-	if e := d.Hy["600715"]; e.Name != "发行院线" {
-		t.Errorf("Hy[600715].Name=%q，希望 发行院线（tdxhy 的 name 其实是行业名）", e.Name)
+	// （600715 三级=发行院线，二级=影视院线 —— 现在取二级）
+	if e := d.Hy["600715"]; e.Name != "影视院线" {
+		t.Errorf("Hy[600715].Name=%q，希望 影视院线（tdxhy 的 name 其实是行业名）", e.Name)
 	}
 	// 市场号映射本身
 	if d.Mkt["600000"] != 1 || d.Mkt["000001"] != 0 {
@@ -358,7 +395,8 @@ func TestParseMalformedBundle(t *testing.T) {
 	// 成分股挂在**顶掉后的**段名下，且保留段内文件顺序
 	goldcmp.RequireEqual(t, "malformed.ConceptMembers", goldcmp.Marshal([]string{"600111", "000111"}),
 		goldcmp.Marshal(d2.ConceptMembers["FullGN"]))
-	// 行业名按 X 码 6/4/2 位逐级前缀查 tdxzs3 的 **881xxx** 表（880999 那行不算行业表）
+	// 行业名按 X 码前缀查 tdxzs3 的 **881xxx** 表（880999 那行不算行业表）；层级是 4→2（二级优先，
+	// 见 hyLevelRunes），位数不够时按现有长度查 —— X01 这种只有一级码的照旧查得到。
 	if e := d2.Hy["600111"]; e.Name != "FullHY" {
 		t.Errorf("Hy[600111].Name=%q，希望 FullHY（X01 ← tdxzs3 里 881000 那行）", e.Name)
 	}
@@ -381,7 +419,58 @@ func TestParseMalformedBundle(t *testing.T) {
 	}
 }
 
-// TestCacheRoundTrip 解析缓存的三条语义（v4：内容指纹 + 不再记 tdx_dir）：
+// TestHyIndustryLevelIsSecond 把「行业维度取二级」这件事单独钉住（2026-12-02 定的口径）。
+// 这条**不依赖本机通达信夹具**，纯内存造三级/二级/一级三行 881xxx，所以任何时候都能跑：
+// 换层级只改 blocks.go 的 hyLevelRunes 一个数，而这里就是改错时第一时间叫的那条。
+// 段名/行业名一律 ASCII：`fileLines` 对每个文件都先做 GBK 解码（见上面那条注释）。
+func TestHyIndustryLevelIsSecond(t *testing.T) {
+	files := Files{
+		// tdxhy 的列序是 市场号|代码|T|…|X（第 2 列才是股票代码）：下面几行的代码就是 000002/000003。
+		"tdxhy.cfg": []byte(
+			"1|600001|T1|a|b|X100101\n" + // 三级码齐全 → 必须取到二级 Lvl2，**不是** Lvl3
+				"0|000002|T1|a|b|X110203\n" + // 没有 X110203 这一行 → 退回二级 X1102 = Only2
+				"0|000003|T1|a|b|X120304\n" + // 二级 X1203 也没有 → 退回一级 X12 = Only1
+				"1|600004|T1\n" + // 没有 X 码 → 空名（`（未标行业）` 桶）
+				"1|600005|T1|a|b|X999999\n", // 各级都查不到 → 空名
+		),
+		"tdxzs3.cfg": []byte(
+			"Lvl1|881001|1|2|0|X10\n" +
+				"Lvl2|881002|1|2|0|X1001\n" +
+				"Lvl3|881003|1|2|0|X100101\n" +
+				"Only2|881004|1|2|0|X1102\n" +
+				"Only1|881005|1|2|0|X12\n" +
+				"NotHY|880999|1|2|0|X13\n", // 不是 881xxx → 不进行业名字表
+		),
+	}
+	d, err := LoadBlocksFromFiles(files, false, "")
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	for code, want := range map[string]string{
+		"600001": "Lvl2", "000002": "Only2", "000003": "Only1", "600004": "", "600005": "",
+	} {
+		if got := d.Hy[code].Name; got != want {
+			t.Errorf("Hy[%s].Name=%q，希望 %q（行业层级=%d，二级优先、查不到退一级）",
+				code, got, want, hyLevelRunes)
+		}
+	}
+	// 原始码必须留着：换层级不需要重取文件，三级名随时能从 X 列算回来。
+	if got := d.Hy["600001"].X; got != "X100101" {
+		t.Errorf("Hy[600001].X=%q，希望保留 tdxhy 原始码 X100101", got)
+	}
+	// HyIndex 是**全层级**的名字→881xxx（467 行那张表），换层级不动它：
+	// 三级名仍在表里（要用就还在），二级名也必须有码，否则走势页的行业行取不到日K。
+	for name, want := range map[string]string{"Lvl2": "881002", "Only2": "881004", "Lvl3": "881003", "Only1": "881005"} {
+		if got := d.HyIndex[name]; got != want {
+			t.Errorf("HyIndex[%s]=%q，希望 %q", name, got, want)
+		}
+	}
+	if _, ok := d.HyIndex["NotHY"]; ok {
+		t.Errorf("880999 那行混进行业指数表了")
+	}
+}
+
+// TestCacheRoundTrip 解析缓存的三条语义（v5：内容指纹 + 不再记 tdx_dir + 带 hy_index 行业码表）：
 //
 //	a) 同样的字节 → 同一个 sig → 命中缓存，拿回等价数据（连 read_at 都是上次那份）；
 //	b) 改一个文件的字节 → 指纹变 → 不命中，重建后缓存按新指纹写回、旧指纹再也不命中；
@@ -431,9 +520,9 @@ func TestCacheRoundTrip(t *testing.T) {
 		t.Errorf("缓存 fetched_at=%q，必须是 2006-01-02 15:04:05（日志直接拿它说事）", fetchedAt)
 	}
 	dataObj, _ := top["data"].(map[string]any)
-	for _, k := range []string{"blocks", "map", "hy", "mkt", "read_at"} {
+	for _, k := range []string{"blocks", "map", "hy", "hy_index", "mkt", "read_at"} {
 		if _, ok := dataObj[k]; !ok {
-			t.Fatalf("缓存 data 缺少键 %s", k)
+			t.Fatalf("缓存 data 缺少键 %s（v5 起必须有 hy_index：行业名 -> 881xxx，缺了行业板块在走势页取不到指数码）", k)
 		}
 	}
 
@@ -451,7 +540,11 @@ func TestCacheRoundTrip(t *testing.T) {
 	goldcmp.RequireEqual(t, "cache.blocks", goldcmp.Marshal(d.Blocks), goldcmp.Marshal(back.Blocks))
 	goldcmp.RequireEqual(t, "cache.map", goldcmp.Marshal(d.Map), goldcmp.Marshal(back.Map))
 	goldcmp.RequireEqual(t, "cache.hy", goldcmp.Marshal(d.Hy), goldcmp.Marshal(back.Hy))
+	goldcmp.RequireEqual(t, "cache.hy_index", goldcmp.Marshal(d.HyIndex), goldcmp.Marshal(back.HyIndex))
 	goldcmp.RequireEqual(t, "cache.mkt", goldcmp.Marshal(d.Mkt), goldcmp.Marshal(back.Mkt))
+	if back.HyIndex["稀土"] != "881083" {
+		t.Errorf("读回的 HyIndex[稀土]=%q，希望 881083（行业指数码丢了，走势页的行业行就画不出日K）", back.HyIndex["稀土"])
+	}
 
 	// a) 同样的字节 → 命中
 	if _, ok := tryCache(cp, sig); !ok {
@@ -510,7 +603,7 @@ func TestCacheRoundTrip(t *testing.T) {
 
 	// v3 时代（本机文件 mtime）的签名永不命中 —— 老缓存一律重建，别指望它顶着
 	if _, ok := tryCache(cp, "v3:1796090497:1796090500:1796090525"); ok {
-		t.Errorf("v3 的 mtime 签名竟然命中了 v4 缓存")
+		t.Errorf("v3 的 mtime 签名竟然命中了 %s 缓存", CacheVer)
 	}
 }
 
@@ -523,11 +616,12 @@ func keysOfMap(m map[string]any) []string {
 	return out
 }
 
-// TestReadPythonCache 仍要能读**旧格式**（Python 那版）的 tdx_blocks_cache.json：
-// 旧结构是 {sig:"v3:mtime…", tdx_dir, data{…}}，新结构只是把 tdx_dir 换成 src/fetched_at，
-// data 段逐字段不变 —— 所以在线取不到板块文件时，老缓存照样能顶着（日志会写清它是哪天取的）。
-// 仓库根那份现在也可能已被本程序自己改写成 v4（sig 前缀 v4）：那种情况下只钉前半条，
-// v3 专属的后半条 SKIP 掉，不装作用真读到了 Python 那份。
+// TestReadPythonCache 钉住**跨版本**的那条纪律（v5 起）：
+// 仓库根那份 `tdx_blocks_cache.json` 可能是 Python 写的 v3、也可能是本程序上一版写的 v4。
+// 两种都是「旧宇宙」：v3 的 sig 是三个本机文件的 mtime（本机文件已不读），v4 少了 `hy_index`
+// （行业名 -> 881xxx 指数码）。二者一律**拒收并重建**，不半新半旧地顶着用 ——
+// 所以这个用例现在断的是「旧版本读不出」，而不是早先那条「老缓存照样能顶」。
+// 只有 sig 前缀就是当前 CacheVer 的那份才走数据断言（本机跑过一轮在线取数之后会写成这样）。
 func TestReadPythonCache(t *testing.T) {
 	wd, _ := os.Getwd()
 	var path string
@@ -542,16 +636,6 @@ func TestReadPythonCache(t *testing.T) {
 	if path == "" {
 		t.Skip("没有 tdx_blocks_cache.json（未跑过 Python）")
 	}
-	d, fetchedAt, err := LoadStaleCache(path)
-	if err != nil {
-		t.Fatalf("读 Python 缓存失败: %v", err)
-	}
-	if len(d.Blocks["GN"]) != 269 {
-		t.Errorf("Python 缓存 GN 概念应 269，实得 %d", len(d.Blocks["GN"]))
-	}
-	if len(d.Mkt) == 0 {
-		t.Errorf("Python 缓存代码表为空")
-	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("读缓存字节失败: %v", err)
@@ -562,13 +646,37 @@ func TestReadPythonCache(t *testing.T) {
 	if err := json.Unmarshal(raw, &top); err != nil {
 		t.Fatalf("缓存不是合法 JSON: %v", err)
 	}
-	if !strings.HasPrefix(top.Sig, "v3:") {
-		t.Skipf("这份缓存不是 v3（Python 那版）格式，下半条钉子跳过：sig=%s", top.Sig)
+	if !strings.HasPrefix(top.Sig, CacheVer+":") {
+		if _, _, err := LoadStaleCache(path); err == nil {
+			t.Errorf("%s 这份旧宇宙缓存（sig=%s）居然还能当兜底用：应当一律拒收并重建", filepath.Base(path), top.Sig)
+		} else {
+			t.Logf("%s 是旧宇宙（sig=%s），按 v5 纪律拒收：%v", filepath.Base(path), top.Sig, err)
+		}
+		return
 	}
-	// v3 的 mtime 签名与新和内容指纹（v4）永不匹配 → 决不会被当成命中（必须重建）
+	d, fetchedAt, err := LoadStaleCache(path)
+	if err != nil {
+		t.Fatalf("读当前版本缓存失败: %v", err)
+	}
+	if len(d.Blocks["GN"]) != 269 {
+		t.Errorf("缓存 GN 概念应 269，实得 %d", len(d.Blocks["GN"]))
+	}
+	if len(d.Mkt) == 0 {
+		t.Errorf("缓存代码表为空")
+	}
+	if len(d.HyIndex) == 0 {
+		t.Errorf("当前版本（%s）的缓存里没有 hy_index：行业板块在走势页取不到 881 指数码", CacheVer)
+	}
+	// 签名是**内容指纹**，不是版本号：这份缓存是程序某次真取回来的宇宙，跟本用例那份合成 bundle
+	// 不是同一份东西 ⇒ 绝不能被当成命中（必须重建）。
+	// 2026-12-02 修：以前这里断的是"没命中就是错"，方向反了；而且它以前根本跑不到 ——
+	// 盘上那份是 v4，走上面「旧版本一律拒收」的分支就 return 了。根目录缓存升成 v5 之后
+	// 这条才第一次被执行，于是把反着的断言暴露出来（和 `TestEMRefreshSlowsAfterClose`
+	// 同一类"只在某一天成立的测试"）。命中/不命中的正例在上面的缓存往返用例里（:483-538）。
 	files := bundleFiles(t)
 	if _, ok := tryCache(path, BuildSig(files)); ok {
-		t.Errorf("Python 的 v3 缓存被当成 v4 命中了：sig=%s", top.Sig)
+		t.Errorf("%s 被当成「本用例这份 bundle 的缓存」命中了：sig=%s，盘上 sig=%s",
+			filepath.Base(path), BuildSig(files), top.Sig)
 	}
-	t.Logf("Python 缓存：%s GN=%d fetched_at=%q sig=%s", filepath.Base(path), len(d.Blocks["GN"]), fetchedAt, top.Sig)
+	t.Logf("缓存：%s GN=%d hy_index=%d fetched_at=%q sig=%s", filepath.Base(path), len(d.Blocks["GN"]), len(d.HyIndex), fetchedAt, top.Sig)
 }

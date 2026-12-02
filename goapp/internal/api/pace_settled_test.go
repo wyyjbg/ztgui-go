@@ -10,6 +10,7 @@ package api
 // 全离线：假的 engine.Source 只回五档并**数批数**（一批 = 一次 0x053e），不联网。
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -25,6 +26,11 @@ type quoteCountingSrc struct {
 	batches  [][]string
 	universe map[string]bool
 	onBars   func(code string) // 日历被问到时把手工预置那份顶回去（见 newSettledFixture 里）
+	// broken 演「整条会话是死的」（2026-12-02 盘后现场：`wsasend` 报 established connection，
+	// 一批都不回并带错误）：候选扫描这一拍必须判"没扫成"，不能把当天算成已扫过。
+	broken bool
+	// dropN 每批只回前 N 只，其余不回 —— 演「部分覆盖」（覆盖率低于下限同样不算扫成）。
+	dropN int
 }
 
 func (s *quoteCountingSrc) Bars(market int, code string, category, start, count int) ([]tdx.Bar, error) {
@@ -42,10 +48,13 @@ func (s *quoteCountingSrc) HistoryTicks(market int, code string, date int, maxRo
 func (s *quoteCountingSrc) Quotes(pairs []tdx.CodeReq) ([]tdx.Quote, error) {
 	codes := make([]string, 0, len(pairs))
 	out := make([]tdx.Quote, 0, len(pairs))
-	for _, p := range pairs {
+	for i, p := range pairs {
 		codes = append(codes, p.Code)
 		if s.universe != nil && !s.universe[p.Code] {
 			continue // 站点不认这只
+		}
+		if s.dropN > 0 && i >= s.dropN {
+			continue // 这一批后半截没回（会话被掐了一半）
 		}
 		// 昨收 10 / 现价 11（主板 +10% 压在涨停价上）、买一挂在涨停价、卖一空 ⇒ 判成封板
 		out = append(out, tdx.Quote{
@@ -56,6 +65,9 @@ func (s *quoteCountingSrc) Quotes(pairs []tdx.CodeReq) ([]tdx.Quote, error) {
 		})
 	}
 	s.batches = append(s.batches, codes)
+	if s.broken {
+		return nil, errors.New("tdx: 会话已死（wsasend: An established connection was aborted）")
+	}
 	return out, nil
 }
 

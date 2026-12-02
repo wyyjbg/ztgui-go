@@ -146,18 +146,54 @@ func TestMarketOfAndFmtD(t *testing.T) {
 	}
 }
 
-// TestIndexCodeOfOnlyFromGivenData 概念→880xxx 只问调用方给的板块数据（在线那一份）：
+// TestIndexCodeOfOnlyFromGivenData 三档各自的指数码只问调用方给的板块数据（在线那一份）：
 // 原来还有「按 tdx_dir 现解析一份」的退路（IndexCode/trendTdxDir），2026-12-01 一起删了。
+//
+// 2026-12-02 钉到三档（现场问题：板块走势页加了行业档，而行业名既不在 GN 里、也没有任何
+// 880 码可查——早先解析 tdxzs3 时 881 行被当场丢掉，只剩 X 码→名。若还按「只查 GN」算，
+// 行业行会拿到空码 ⇒ 日K/分时整片取不到，界面表现是「行业这一档没数据」）：
+//   - concept → Blocks["GN"] 的 880xxx
+//   - style   → Blocks["FG"] 的 880xxx
+//   - industry→ HyIndex 的 881xxx
+//   - kind 传空 = concept（老调用/回放夹具的行为不变）；未知 kind 给空码，不许顺手套 GN/FG。
+//
+// 同名跨档必须各查各的：「聚氨酯」既是概念名也是行业名，只有 kind 进开关才不会
+// 行业行拿到概念那个 880 码（画出来是另一条指数的走势）。
 func TestIndexCodeOfOnlyFromGivenData(t *testing.T) {
-	d := blocksDataWithIndex("测试概念", "880999")
-	if got := indexCodeOf("测试概念", d); got != "880999" {
-		t.Errorf("indexCodeOf=%q，希望 880999", got)
+	d := blocksDataThreeKinds()
+	cases := []struct {
+		kind, name, want string
+		why              string
+	}{
+		{KindConcept, "测试概念", "880999", "概念查 GN"},
+		{"", "测试概念", "880999", "kind 空按 concept（老调用）"},
+		{KindConcept, "测试风格", "", "风格名不在 GN 里，概念档不该拿到 FG 的码"},
+		{KindStyle, "测试风格", "880888", "风格查 FG"},
+		{KindStyle, "测试概念", "", "概念名不在 FG 里"},
+		{KindIndustry, "聚氨酯", "881070", "行业查 HyIndex（881xxx）"},
+		// 同名跨档：概念档给 GN 的 880、行业档给 881，两边不许串
+		{KindConcept, "聚氨酯", "880777", "同名的概念行仍走 GN"},
+		{KindStyle, "聚氨酯", "", "同名的行业名不在 FG 里"},
+		{KindIndustry, "测试概念", "", "概念名不在行业表里"},
+		{"nope", "聚氨酯", "", "未知 kind 给空码（不许回退成 GN）"},
+		{KindIndustry, "没这个板块", "", "不存在的板块给空码"},
 	}
-	if got := indexCodeOf("没这个概念", d); got != "" {
-		t.Errorf("不存在的概念应给空码，got %q", got)
+	for _, c := range cases {
+		if got := indexCodeOf(c.name, d, c.kind); got != c.want {
+			t.Errorf("indexCodeOf(%q,%q)=%q，希望 %q（%s）", c.kind, c.name, got, c.want, c.why)
+		}
 	}
-	if got := indexCodeOf("测试概念", nil); got != "" {
+	// 导出版与内部版必须同一个口径（api 层只认 trend.IndexCodeOf 这一处真相）
+	for _, c := range cases {
+		if got := IndexCodeOf(d, c.kind, c.name); got != c.want {
+			t.Errorf("IndexCodeOf(%q,%q)=%q，希望 %q（与 indexCodeOf 分叉）", c.kind, c.name, got, c.want)
+		}
+	}
+	if got := indexCodeOf("测试概念", nil, KindConcept); got != "" {
 		t.Errorf("没给板块数据（data=nil）只能给空码，got %q", got)
+	}
+	if got := indexCodeOf("", d, KindConcept); got != "" {
+		t.Errorf("空板块名只能给空码，got %q", got)
 	}
 }
 
@@ -166,5 +202,25 @@ func TestIndexCodeOfOnlyFromGivenData(t *testing.T) {
 func blocksDataWithIndex(name, code string) *blocks.Data {
 	return &blocks.Data{
 		Blocks: map[string]map[string]blocks.BlockMeta{"GN": {name: {Index: code}}},
+	}
+}
+
+// blocksDataThreeKinds 三档都有、且故意让「聚氨酯」在 GN/行业表里同名（三级口径下的现场同名板块；
+// 行业改二级后实测不再同名，夹具照旧同名，钉的是「同名不许顶包」这条路）。
+// FG 里放一个**没有指数码**的板块（实测深港通SZ/融资融券/沪港通SH 就是这种），
+// 钉住「名字在 FG 里但 Index 为空」也照实给空码，不去别处凑一个。
+func blocksDataThreeKinds() *blocks.Data {
+	return &blocks.Data{
+		Blocks: map[string]map[string]blocks.BlockMeta{
+			"GN": {
+				"测试概念": {Index: "880999"},
+				"聚氨酯":  {Index: "880777"},
+			},
+			"FG": {
+				"测试风格":   {Index: "880888"},
+				"测试无码风格": {},
+			},
+		},
+		HyIndex: map[string]string{"聚氨酯": "881070"},
 	}
 }

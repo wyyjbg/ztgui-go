@@ -75,6 +75,7 @@ func EventColumns() []Col {
 }
 
 // HotColumns 板块热度三列（后端已排序、已取前 25，前端不再排、不再画条形）。
+// 概念/风格/行业三个子页共用这一份列定义——「板块」这一列在行业档就是行业名。
 func HotColumns() []Col {
 	return []Col{
 		{Key: "name", Title: "板块", Width: "180px", Align: "left"},
@@ -84,13 +85,22 @@ func HotColumns() []Col {
 	}
 }
 
-// TrendColumns 概念100日走势 13 列。
+// TrendColumns 板块走势 14 列（2026-12-02：页签从「概念100日走势」改名，行集合从只有概念
+// 扩成概念/风格/行业三类，并加「类型」列 ⇒ 13 列变 14 列。列集合是界面契约：
+// Wails 口 app.js 里有一份手工副本，靠 present_parity.mjs 逐字段对账）。
 func TrendColumns() []Col {
 	return []Col{
-		{Key: "name", Title: "概念", Width: "96px", Align: "left"},
+		{Key: "name", Title: "板块", Width: "96px", Align: "left"},
+		// 类型：2026-12-02 板块走势页把概念/风格/行业三类并进一张表，必须有这一列才看得懂
+		// 一行是哪类板块（指数码 880xxx 同时是概念和风格、881xxx 是行业，光看码不直观）。
+		// 行数据里给的是口径码（concept/style/industry），显示文案在 Cell 的 Sem="kind" 分支。
+		{Key: "kind", Title: "类型", Width: "48px", Align: "center", Sem: "kind"},
 		{Key: "cnt", Title: "涨停", Width: "36px", Align: "right", Num: true},
 		{Key: "src", Title: "来源", Width: "60px", Align: "center"},
-		{Key: "code", Title: "指数", Width: "54px", Align: "left"},
+		// 指数列：这一页现在同时出现 880xxx（概念/风格）与 881xxx（行业），这列要能整串读出来
+		// 才算自证（哪档配的哪家指数）。旧宽 54px 在 MyGo 口被格子内边距吃掉，只剩 4 个字符
+		// （截图上打成「881…」）。72px = 6 位码 + 内边距，两个口都够。
+		{Key: "code", Title: "指数", Width: "72px", Align: "left"},
 		{Key: "rng", Title: "区间", Width: "104px", Align: "left"},
 		{Key: "chg", Title: "区间%", Width: "56px", Align: "right", Num: true},
 		{Key: "c20", Title: "20日%", Width: "52px", Align: "right", Num: true},
@@ -108,8 +118,10 @@ func TrendColumns() []Col {
 	}
 }
 
-// TrendDefaultSort 概念100日走势表的**默认行序**：今日% 降序（今天最强的概念排最上面）。
+// TrendDefaultSort 板块走势表的**默认行序**：今日% 降序（三类板块放一起，涨得最凶的排最上面）。
 // 2026-12-01 用户要求「默认按 今日% 排序」；同一天该列还加了动态色块（Sem=heat）。
+// 2026-12-02 三类板块合并进这一张表，用户要的「按涨幅排序」就是这一条：仍然只有默认序，
+// 列头不绑点击（见 api.viewGrid 里 hot/trend 两张表的 sortable=false）。
 //
 // 为什么写在这里而不是界面里：默认序属于**这张表的口径**，Wails 口和 MyGo 口都从
 // present.Grid 拿行序（api.viewGrid 在建表时落到 SortKey/SortAsc），两边不该各定一套。

@@ -119,9 +119,40 @@ func MarketOf(code string) int {
 	return 1
 }
 
-func blocksIndexCode(d *blocks.Data, name string) string {
-	if m, ok := d.Blocks["GN"][name]; ok {
-		return m.Index
+// BlockKind 板块口径（与 api.KindConcept/Style/Industry 同一组字符串）。
+const (
+	KindConcept  = "concept"
+	KindStyle    = "style"
+	KindIndustry = "industry"
+)
+
+// IndexCodeOf 板块名 -> 板块指数代码，按 kind 三查：
+//   - concept → Blocks["GN"]（880xxx，实测 269 个全有码）
+//   - style   → Blocks["FG"]（880xxx，161 个里 3 个没码：深港通SZ/融资融券/沪港通SH）
+//   - industry→ Data.HyIndex（881xxx，来自 tdxzs3.cfg 的 467 行行业指数）
+//
+// 2026-12-02 起从「只查 GN」改成这样：板块走势页现在三档并存，而行业名既不在 GN 里、
+// 也没有任何 880 码可查（早先 881 码在解析 tdxzs3 时被当场丢掉，只留了 X 码→名）。
+// kind 传空按 concept，保持旧调用（回放夹具/CLI）的行为不变。
+// 实测这三类码在 7709 上都取得到（market=1）：880569 昨收 3220.81、880771 1315.10、
+// 881083 743.34、881070 1166.21，分时各 240 个点（debug/tickprobe，2026-12-02 14:26）。
+func IndexCodeOf(d *blocks.Data, kind, name string) string {
+	if d == nil || name == "" {
+		return ""
+	}
+	switch kind {
+	case "", KindConcept:
+		if m, ok := d.Blocks["GN"][name]; ok {
+			return m.Index
+		}
+		return ""
+	case KindStyle:
+		if m, ok := d.Blocks["FG"][name]; ok {
+			return m.Index
+		}
+		return ""
+	case KindIndustry:
+		return d.HyIndex[name]
 	}
 	return ""
 }
@@ -682,7 +713,11 @@ func tdxBarsWith(code string, days int, cli BarsClient, market int, index *bool,
 // Src：'auto'（默认，7709 在线 → 东财 BK 兜底）/ 'tdx7709'（只走 7709）/ 'em'（只走东财）。
 // 原来的 'tdx'（只走本机 vipdoc .day）已按要求删除 —— 见 BlockKline 注释。
 type KlineOpts struct {
-	Name   string
+	Name string
+	// Kind 板块口径：concept（880xxx）/ style（880xxx）/ industry（881xxx）；空=concept。
+	// 它决定去哪张表找指数码，也决定**能不能走东财兜底**（东财只有概念表，风格/行业
+	// 宁可这行缺失，也不被近似匹配顶成一个不相干的板块）。
+	Kind   string
 	Days   int
 	Src    string // auto/tdx7709/em
 	Online bool
@@ -691,20 +726,17 @@ type KlineOpts struct {
 	Cache  *Cache
 	// Data：已经装载好的板块数据（对应 Python block_trend 的模块级 `_blocks` memo，
 	// block_trend.py:163-168 `blocks(tdx_dir)` 一个进程只解析一次）。
-	// api 层一次要跑 25 个概念，靠这份 memo 少解析 24 次（744KB 的 infoharbor_block.dat）。
-	// 这份 Data 只可能来自在线板块包：本机目录不再解析（2026-12-01）。
+	// api 层一次要跑三档各 25 个板块（最多 75 行），靠这份 memo 少解析 74 次
+	// （744KB 的 infoharbor_block.dat）。这份 Data 只可能来自在线板块包：本机目录不再解析（2026-12-01）。
 	Data *blocks.Data
 }
 
-// indexCodeOf 概念的板块指数代码（880xxx）：只查调用方给的板块数据（在线那份）。
-func indexCodeOf(name string, data *blocks.Data) string {
-	if data == nil {
-		return ""
-	}
-	return blocksIndexCode(data, name)
+// indexCodeOf 板块的指数代码：只查调用方给的板块数据（在线那份），按 kind 三查。
+func indexCodeOf(name string, data *blocks.Data, kind string) string {
+	return IndexCodeOf(data, kind, name)
 }
 
-// BlockKline 一个概念的日K。found=false 表示 7709 在线与东财都没取到。
+// BlockKline 一个板块的日K。found=false 表示 7709 在线与东财都没取到。
 //
 // 2026-11-28 按要求清理取数：**只走在线**（7709 bars → 东财 BK 兜底），不再读通达信本机
 // `vipdoc\...\*.day`。原先的两条本机退路（via='vipdoc'、'vipdoc+fill'）已删除 —— 那份 880xxx
@@ -712,16 +744,24 @@ func indexCodeOf(name string, data *blocks.Data) string {
 // 正是「储能这类板块看着取不到数据」「分时昨收错位、零轴不居中」的根源。
 // 2026-12-01 连 `.day` 的解析器本身也删了（ReadDayFile/DayPath/LocalFresh），
 // 夹具与离线核对改走 7709 在线（trend_parity_test 那批用例随之调整）。
+// 2026-12-02 加 Kind：风格板块查 FG、行业板块查 HyIndex（881xxx），三档都走同一条
+// 7709 路径（market=1、index=true，实测 881083/881070 与 880xxx 一样有日K 与 240 点分时）。
 func BlockKline(o KlineOpts) (map[string]any, bool) {
 	days := o.Days
 	src := o.Src
 	if src == "" {
 		src = "auto"
 	}
-	code := indexCodeOf(o.Name, o.Data)
+	kind := o.Kind
+	if kind == "" {
+		kind = KindConcept
+	}
+	code := indexCodeOf(o.Name, o.Data, kind)
 	emc, emn, how := "", "", "-"
-	items := o.Cache.conceptsOrDefault()
-	emc, emn, how = EmMatch(o.Name, items)
+	if kind == KindConcept {
+		// 东财概念表只认概念板块名；风格/行业不去那儿近似匹配（见 KlineOpts.Kind）。
+		emc, emn, how = EmMatch(o.Name, o.Cache.conceptsOrDefault())
+	}
 
 	today, _ := strconv.Atoi(time.Now().Format("20060102"))
 	tgt := today
@@ -740,7 +780,10 @@ func BlockKline(o KlineOpts) (map[string]any, bool) {
 			note = fmt.Sprintf("7709 最新只到 %s（目标日 %s 之后无数据）", FmtD(net[len(net)-1].D), FmtD(tgt))
 		}
 		return map[string]any{
-			"name": o.Name, "src": "通达信7709", "via": "7709", "code": code, "how": "gn",
+			// how 标出这一行是从哪张板块表取到码的：概念沿用 "gn"（与 Python 夹具一致），
+			// 风格 "fg"、行业 "hy"（2026-12-02 新增，Go 侧独有维度）。
+			"name": o.Name, "src": "通达信7709", "via": "7709", "code": code,
+			"how": howOfKind(kind), "kind": kind,
 			"live": len(net), "label": fmt.Sprintf("通达信 %s（7709 在线K线）", code),
 			"bars": net, "range": []int{net[0].D, net[len(net)-1].D}, "note": note,
 		}, true
@@ -765,10 +808,23 @@ func BlockKline(o KlineOpts) (map[string]any, bool) {
 		tail = "（近似名）"
 	}
 	return map[string]any{
-		"name": o.Name, "src": "东财", "via": "em", "code": emc, "how": how, "live": 0,
+		"name": o.Name, "src": "东财", "via": "em", "code": emc, "how": how, "kind": kind, "live": 0,
 		"label": fmt.Sprintf("东财 %s %s%s", emc, emn, tail),
 		"bars":  bars, "range": []int{bars[0].D, bars[len(bars)-1].D}, "note": note,
 	}, true
+}
+
+// howOfKind 7709 成功行里标「这一行的指数码是从哪张板块表查到的」。
+// 概念沿用 "gn"（与 Python 金标准夹具逐字节一致），"fg"/"hy" 是 2026-12-02 起
+// 风格档与行业档的新维度（Python 侧没有对照，见 docs/GO_迁移结果.md）。
+func howOfKind(kind string) string {
+	switch kind {
+	case KindStyle:
+		return "fg"
+	case KindIndustry:
+		return "hy"
+	}
+	return "gn"
 }
 
 // ---- 分时 ----
@@ -805,7 +861,10 @@ func MinuteSettled(date int) bool {
 
 // MinuteOpts block_minute 参数。
 type MinuteOpts struct {
-	Name   string
+	Name string
+	// Kind 同 KlineOpts.Kind：决定去概念/风格/行业哪张表找指数码（880xxx / 880xxx / 881xxx）。
+	// 空按 concept，保持旧调用不变。
+	Kind   string
 	Date   *int
 	Cli    BarsClient
 	Market int
@@ -815,9 +874,10 @@ type MinuteOpts struct {
 	Data *blocks.Data
 }
 
-// BlockMinute 板块指数分时。found=false 表示取不到。
+// BlockMinute 板块指数分时。found=false 表示取不到（包括这一档根本没有指数码的板块，
+// 如实测 3 个没有指数码的风格板块：深港通SZ/融资融券/沪港通SH）。
 func BlockMinute(o MinuteOpts) (map[string]any, bool) {
-	code := indexCodeOf(o.Name, o.Data)
+	code := indexCodeOf(o.Name, o.Data, o.Kind)
 	if code == "" {
 		return nil, false
 	}

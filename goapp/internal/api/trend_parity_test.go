@@ -4,7 +4,10 @@ package api
 //
 // 夹具：testdata/golden/promo_20261113.json（tools\gen_go_golden_promo.py 从 Python 本体导出）
 //   hot.concept / hot.style 各 25 行：name / cnt / codes **逐字节**相等；
-//   trend 25 行：cnt/label/src/via/code/how/range/live/note + bars + s（21 个读数，1e-9 容差）。
+//     （hot.industry 是 2026-12-02 加的第三档，Python 那侧没有对应物 ⇒ 夹具里没这一键，
+//      对拍时只钉「本侧算出了形状正确的表」，见 TestHotBlocksGoldenPromo）
+//   trend 按 kind 各 25 行：cnt/label/src/via/code/how/range/live/note + bars + s（21 个读数，1e-9 容差）。
+//     `kind`/`key` 两列是 Go 侧新增（合并三档后 name 不再唯一），不进逐字节段，单独钉。
 //
 // 联网那一步在测试里用「夹具回放」的假 BarsClient 注入（离线、可重复）；
 // 真站烟测另开一条 TDX_NET=1 门控的测试，连不上/非交易时段一律 SKIP 而不是 FAIL。
@@ -304,15 +307,38 @@ func TestHotBlocksGoldenPromo(t *testing.T) {
 
 	hot, _ := fx["hot"].(map[string]any)
 	cells, diffs := 0, []string{}
-	for _, kind := range []string{"concept", "style"} {
+	// 三档都走一遍（hotKinds 的固定序）。**行业档 Python 那侧没有对应物**（zt_gui.py 只有
+	// 概念/风格两档热度榜），所以夹具里没这一键时不比对数值，但仍然要钉「Go 这侧算出了一张
+	// 形状正确的表」——以前这里是 `style := kind=="style"`，多一档会被静默当概念榜，
+	// 有数据、画得出来，其实一档都不是那个口径。
+	for _, kind := range hotKinds {
 		gold, _ := hot[kind].([]any)
-		if len(gold) == 0 {
+		if len(gold) == 0 && kind != KindIndustry {
 			t.Skipf("夹具 hot.%s 段为空（导出可能被打断）：重跑 tools\\gen_go_golden_promo.py", kind)
 		}
-		if len(gold) != 25 {
-			t.Fatalf("%s：夹具行数=%d，应为 25", kind, len(gold))
+		if len(gold) > 0 && len(gold) != hotTopN {
+			t.Fatalf("%s：夹具行数=%d，应为 %d（每档只留前 25）", kind, len(gold), hotTopN)
 		}
 		got := buildHotBlocks(rows, m.Bl, kind)
+		if len(gold) == 0 {
+			// 无对照的一档：只钉形状与「每档 ≤25、cnt>0 ⇒ codes 非空」这几条通则。
+			if len(got) == 0 {
+				t.Errorf("%s：Go 侧算出空表——真实板块表里行业列不该整列为空（未标行业的会归 %q 桶）", kind, hyUnlabeled)
+			}
+			if len(got) > hotTopN {
+				t.Errorf("%s：%d 行，超过每档上限 %d", kind, len(got), hotTopN)
+			}
+			for i, r := range got {
+				if r["name"].(string) == "" {
+					t.Errorf("%s[%d] 板块名为空", kind, i)
+				}
+				if c, _ := numOf(r["cnt"]); c > 0 && r["codes"].(string) == "" {
+					t.Errorf("%s[%d] %q：热度 %v 却没有代表个股", kind, i, r["name"], r["cnt"])
+				}
+			}
+			t.Logf("%s：无 Python 对照（Go 新增维度），本侧 %d 行", kind, len(got))
+			continue
+		}
 		if len(got) != len(gold) {
 			t.Errorf("%s：行数 golden=%d got=%d", kind, len(gold), len(got))
 		}
@@ -346,7 +372,7 @@ func TestHotBlocksGoldenPromo(t *testing.T) {
 	if len(diffs) > 0 {
 		t.Errorf("hot 对拍 diff=%d cells=%d\n  %s", len(diffs), cells, head(diffs, 12))
 	}
-	t.Logf("hot 合计 cells=%d diff=%d（25 概念 + 25 风格 × name/cnt/codes）", cells, len(diffs))
+	t.Logf("hot 合计 cells=%d diff=%d（每档 25 行 × name/cnt/codes，共三档）", cells, len(diffs))
 }
 
 // ---------------- BlockTrend ↔ 夹具 trend（夹具回放，不联网） ----------------
@@ -409,6 +435,34 @@ func barsFromFixture(t *testing.T, list []any) []tdx.Bar {
 	return out
 }
 
+// trendFixtureKind 夹具行上的 kind；旧夹具（Python 只导概念档）没有这一列 ⇒ 按 concept 算。
+func trendFixtureKind(r map[string]any) string {
+	k, _ := r["kind"].(string)
+	if k == "" {
+		return KindConcept
+	}
+	return k
+}
+
+// trendGoldenCols 夹具与本侧**共有**的列（逐字节对拍用这一组）。
+// `key` 不在里面：它是 Go 侧新增的身份列（`api.TrendRowKey`，合并三档后 name 不再唯一），
+// Python 那半边没有这一列 ⇒ 拿进对拍只会假红；`kind` 也一样，只有当夹具里带上时才比。
+// 这两列单独钉（见下面的 kind/key 段），不混进逐字节段。
+var trendGoldenCols = []string{"name", "cnt", "label", "src", "via", "code", "how",
+	"range", "live", "note", "bars", "s"}
+
+// trendHowOfKind 7709 成功行里 `how` 的期望值：概念仍是 "gn"（与 Python 夹具逐字节一致），
+// 风格 "fg"、行业 "hy" 是 2026-12-02 新增的 Go 侧维度。
+func trendHowOfKind(kind string) string {
+	switch kind {
+	case KindStyle:
+		return "fg"
+	case KindIndustry:
+		return "hy"
+	}
+	return "gn"
+}
+
 func TestBlockTrendGoldenPromo(t *testing.T) {
 	resetTrendMemo()
 	fx := loadPromoFixture(t)
@@ -417,9 +471,9 @@ func TestBlockTrendGoldenPromo(t *testing.T) {
 	if len(gold) == 0 {
 		t.Skip("夹具 trend 段为空（导出可能被打断或 --no-trend）：重跑 tools\\gen_go_golden_promo.py")
 	}
-	if len(gold) != 25 {
-		t.Fatalf("夹具 trend 行数=%d，应为 25", len(gold))
-	}
+	// 行数钉子从「整段 25」改成**按 kind 各 25**：三档合并后整段最多 75 行，
+	// 只钉整段条数等于没钉（少了哪一档都看不出来）。
+	perKind := map[string]int{}
 	names := make([]trendName, 0, len(gold))
 	cli := &fixtureBarsClient{byCode: map[string][]tdx.Bar{}}
 	for _, v := range gold {
@@ -427,9 +481,22 @@ func TestBlockTrendGoldenPromo(t *testing.T) {
 		nm, _ := r["name"].(string)
 		code, _ := r["code"].(string)
 		cnt, _ := numOf(r["cnt"])
-		names = append(names, trendName{Name: nm, Cnt: int(cnt)})
+		kind := trendFixtureKind(r)
+		perKind[kind]++
+		names = append(names, trendName{Name: nm, Cnt: int(cnt), Kind: kind})
 		cli.byCode[code] = barsFromFixture(t, r["bars"].([]any))
 	}
+	for _, kind := range hotKinds { // 只有夹具里出现的那几档必须各 25（不放宽成「随便几行」）
+		if n, ok := perKind[kind]; ok && n != hotTopN {
+			t.Errorf("夹具 trend 里 %s 档行数=%d，应为 %d（每档热度榜前 25）", kind, n, hotTopN)
+		}
+	}
+	for kind := range perKind {
+		if kind != KindConcept && kind != KindStyle && kind != KindIndustry {
+			t.Errorf("夹具 trend 里出现未知 kind=%q（钉子：hotKinds 之外的档不进走势页）", kind)
+		}
+	}
+	t.Logf("夹具 trend：%d 行（%v）", len(gold), perKind)
 	tgt := 20261113
 	sp := trendSpec{
 		Names: names, Days: 100, Src: "auto", Online: true, Target: tgt,
@@ -444,19 +511,32 @@ func TestBlockTrendGoldenPromo(t *testing.T) {
 		gm := gold[i].(map[string]any)
 		var gr any = map[string]any{}
 		if i < len(got) {
-			gr = got[i]
+			gr = onlyKeys(got[i], trendGoldenCols...)
 		}
-		cells += countCells("trend["+strconv.Itoa(i)+"]", gm, goldcmp.Marshal(gr), &diffs)
+		cells += countCells("trend["+strconv.Itoa(i)+"]", onlyKeys(gm, trendGoldenCols...),
+			goldcmp.Marshal(gr), &diffs)
 	}
 	if len(diffs) > 0 {
 		t.Errorf("trend 对拍 diff=%d cells=%d\n  %s", len(diffs), cells, head(diffs, 15))
 	}
 	t.Logf("trend 合计 cells=%d diff=%d（假 7709 回放 %d 次请求）", cells, len(diffs), cli.calls)
 
-	// 主路标记：这台机器上 Python 25 个概念全走 via='7709' / how='gn' / src='通达信7709'
+	// 主路标记：这台机器上夹具里的板块全走 via='7709' / src='通达信7709'，
+	// `how` 按档分（概念 gn、风格 fg、行业 hy）；每行还必须带上 kind 与 key。
 	for i, r := range got {
-		if r["via"] != "7709" || r["how"] != "gn" || r["src"] != "通达信7709" {
-			t.Errorf("trend[%d] 主路标记不符：via=%v how=%v src=%v", i, r["via"], r["how"], r["src"])
+		kind, _ := r["kind"].(string)
+		name, _ := r["name"].(string)
+		if kind == "" {
+			t.Errorf("trend[%d] %q 没有 kind：合并三档后没这一列就分不清是哪口径的行", i, name)
+		}
+		if r["via"] != "7709" || r["src"] != "通达信7709" {
+			t.Errorf("trend[%d] 主路标记不符：via=%v src=%v", i, r["via"], r["src"])
+		}
+		if want := trendHowOfKind(kind); r["how"] != want {
+			t.Errorf("trend[%d] %q（kind=%q）how=%v，希望 %v", i, name, kind, r["how"], want)
+		}
+		if want := TrendRowKey(kind, name); r["key"] != want {
+			t.Errorf("trend[%d] key=%v，希望 %q（界面上两行同名的板块靠它区分）", i, r["key"], want)
 		}
 		if bs, ok := r["bars"].([]trend.Bar); ok && len(bs) != 100 {
 			t.Errorf("trend[%d] bars 根数=%d，应为 100", i, len(bs))
@@ -524,7 +604,7 @@ func TestBlockMinuteReplay(t *testing.T) {
 		t.Skipf("板块表里没有 %s，换夹具日期后需要更新用例", name)
 	}
 	sp := trendSpec{Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}, Target: 20261113}
-	got := buildBlockMinute(name, 20261113, sp)
+	got := buildBlockMinute(name, 20261113, "", sp)
 	if got == nil {
 		t.Fatalf("BlockMinute 取不到（夹具回放应该有分时）")
 	}
@@ -587,7 +667,7 @@ func TestBlockTrendOnlineOnly(t *testing.T) {
 	d := realBlocksData(t)
 	for _, src := range []string{"auto", "tdx7709", "tdx"} {
 		sp := trendSpec{
-			Names: []trendName{{Name: "新能源车", Cnt: 11}},
+			Names: []trendName{{Name: "新能源车", Cnt: 11, Kind: KindConcept}},
 			Days:  100, Src: src, Online: false, Target: 20261113,
 			Data: d, Cache: &trendCache{c: trend.NewCache()},
 		}
@@ -600,7 +680,7 @@ func TestBlockTrendOnlineOnly(t *testing.T) {
 		{D: "20261113", O: 1710, H: 1730, L: 1681, C: 1681.55, Up: 108, Down: 974},
 	}}}
 	sp := trendSpec{
-		Names: []trendName{{Name: "新能源车", Cnt: 11}}, Days: 100, Src: "auto",
+		Names: []trendName{{Name: "新能源车", Cnt: 11, Kind: KindConcept}}, Days: 100, Src: "auto",
 		Online: true, Target: 20261113, Data: d, Cli: fake,
 		Cache: &trendCache{c: trend.NewCache()},
 	}
@@ -673,8 +753,10 @@ func TestBlockTrendEastMoney(t *testing.T) {
 	}
 	fe := &fakeEM{concepts: lists, bars: map[string][]em.KBar{"BK1100": kbars}}
 	// 没有 7709（Cli=nil）、也没有本机日线那一档（2026-12-01 已删）→ 第三档：东财
+	// 名单必须写明 kind：生产里名单来自快照（每项都带档），而**东财这档兜底只认 concept**
+	// （`runBlockKline` 的 emOK；kind 传空在这一侧不算概念，见 TestBlockTrendEmFallbackOnlyForConcept）。
 	sp := trendSpec{
-		Names: []trendName{{Name: name, Cnt: 11}}, Days: 3, Src: "auto", Online: true,
+		Names: []trendName{{Name: name, Cnt: 11, Kind: KindConcept}}, Days: 3, Src: "auto", Online: true,
 		Target: 20261113, Data: d, EM: fe, Cache: &trendCache{c: trend.NewCache()},
 	}
 	got := buildBlockTrend(sp)
@@ -745,7 +827,7 @@ func TestTrendMemoTTL(t *testing.T) {
 	cli := &fixtureBarsClient{byCode: map[string][]tdx.Bar{"880951": one},
 		mins: map[string][]tdx.MinutePoint{"880951": {{Time: "09:30", Price: 1, Vol: 1},
 			{Time: "09:31", Price: 2, Vol: 2}}}}
-	sp := trendSpec{Names: []trendName{{Name: name, Cnt: 1}}, Days: 5, Src: "auto",
+	sp := trendSpec{Names: []trendName{{Name: name, Cnt: 1, Kind: KindConcept}}, Days: 5, Src: "auto",
 		Online: true, Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}}
 	if len(buildBlockTrend(sp)) != 1 {
 		t.Fatalf("第一次没取到")
@@ -788,18 +870,18 @@ func TestTrendMemoTTL(t *testing.T) {
 	d0 := time.Now().Format("20060102")
 	dd, _ := strconv.Atoi(d0)
 	sp4 := sp
-	if buildBlockMinute(name, dd, sp4) == nil {
+	if buildBlockMinute(name, dd, "", sp4) == nil {
 		t.Fatalf("分时第一次没取到")
 	}
 	m1 := cli.minCalls
-	if buildBlockMinute(name, dd, sp4) == nil {
+	if buildBlockMinute(name, dd, "", sp4) == nil {
 		t.Fatalf("分时第二次（memo）没取到")
 	}
 	if cli.minCalls != m1 {
 		t.Errorf("当天分时 30 秒内应走 memo：0x0fb4 请求 %d → %d", m1, cli.minCalls)
 	}
 	// 历史日 = 永久；且要落进 block_trend_cache.json 的 'min:<code>:<date>' 键
-	if buildBlockMinute(name, 20261113, sp4) == nil {
+	if buildBlockMinute(name, 20261113, "", sp4) == nil {
 		t.Fatalf("历史分时没取到")
 	}
 	if _, ok := sp4.Cache.c.Kline["min:880951:20261113"]; !ok {
@@ -809,7 +891,7 @@ func TestTrendMemoTTL(t *testing.T) {
 		t.Errorf("缓存应被标脏")
 	}
 	m2 := cli.minCalls
-	buildBlockMinute(name, 20261113, sp4)
+	buildBlockMinute(name, 20261113, "", sp4)
 	if cli.minCalls != m2 {
 		t.Errorf("历史日分时应永久缓存：%d → %d", m2, cli.minCalls)
 	}
@@ -910,7 +992,7 @@ func TestBlockMinutePrevFromOnlineBar(t *testing.T) {
 		mins: map[string][]tdx.MinutePoint{"880951": pts},
 	}
 	sp := trendSpec{Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}}
-	got := buildBlockMinute("新能源车", 20261113, sp)
+	got := buildBlockMinute("新能源车", 20261113, "", sp)
 	if got == nil {
 		t.Fatalf("BlockMinute 取不到")
 	}
@@ -976,7 +1058,7 @@ func TestBlockMinutePrevUsesPrevTradeDayClose(t *testing.T) {
 		mins: map[string][]tdx.MinutePoint{"880730": pts},
 	}
 	sp := trendSpec{Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}}
-	got := buildBlockMinute("储能", 20261127, sp)
+	got := buildBlockMinute("储能", 20261127, "", sp)
 	if got == nil {
 		t.Fatalf("BlockMinute 取不到（储能 880730）")
 	}
@@ -1013,7 +1095,7 @@ func TestBlockMinutePrevEmptyWhenOnlineDead(t *testing.T) {
 	cli := &fixtureBarsClient{ // byCode 里没有 880730 → 在线K线取不到
 		mins: map[string][]tdx.MinutePoint{"880730": pts}}
 	sp := trendSpec{Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}}
-	got := buildBlockMinute("储能", 20261127, sp)
+	got := buildBlockMinute("储能", 20261127, "", sp)
 	if got == nil {
 		t.Fatalf("BlockMinute 取不到")
 	}
@@ -1046,8 +1128,18 @@ func TestTrendBindingsEmptyState(t *testing.T) {
 	if v := a.BlockTrend(100, "auto", true); v == nil || len(v) != 0 {
 		t.Errorf("BlockTrend 空态应为空数组，得 %v", v)
 	}
-	if v := a.BlockMinute("新能源车", 20261113); v != nil {
+	if v := a.BlockMinute("新能源车", 20261113, ""); v != nil {
 		t.Errorf("BlockMinute 取不到应为 nil，得 %v", v)
+	}
+	// 空态下带 kind 也一样给 nil（三档共用同一条绑定，kind 只是查表的档）
+	for _, kind := range hotKinds {
+		if v := a.BlockMinute("新能源车", 20261113, kind); v != nil {
+			t.Errorf("BlockMinute(%q) 空态应为 nil，得 %v", kind, v)
+		}
+	}
+	// 未知 kind 在空态下同样给 nil（不因为「不认识这一档」就退回概念档去取数）
+	if v := a.BlockMinute("新能源车", 20261113, "nope"); v != nil {
+		t.Errorf("BlockMinute(未知 kind) 应为 nil，得 %v", v)
 	}
 	// 夹具里的行喂给 map 版入口，确认 raw 列也能取到（zt_gui.render_hot 用的是 r['raw']）
 	rows := []map[string]any{{
@@ -1085,7 +1177,7 @@ func numPtr(v any) *float64 {
 
 // ---------------- 真站烟测（只在 TDX_NET=1 时跑） ----------------
 
-// TestProbeBlockTrendOnline 连真 7709 复核「概念100日走势」的主路：
+// TestProbeBlockTrendOnline 连真 7709 复核「板块走势」的主路：
 // via/src/how/label/range 与夹具一致、根数=100、末根=20261113。
 // 休市/连不上 → SKIP（不 FAIL）。
 //
@@ -1106,7 +1198,7 @@ func TestProbeBlockTrendOnline(t *testing.T) {
 		r := v.(map[string]any)
 		nm, _ := r["name"].(string)
 		cnt, _ := numOf(r["cnt"])
-		names = append(names, trendName{Name: nm, Cnt: int(cnt)})
+		names = append(names, trendName{Name: nm, Cnt: int(cnt), Kind: trendFixtureKind(r)})
 	}
 	cli := tdx.ConnectBest(nil, 5*time.Second, true, 6)
 	if cli == nil {
@@ -1173,7 +1265,7 @@ func TestProbeBlockMinuteOnline(t *testing.T) {
 	// 昨收**只可能来自 7709 在线K线**：原来这里还要 `realTdxDir` 拿安装目录
 	// （vipdoc 里有板块 .day → 昨收取自本机日线），本机读取已删（2026-12-01）。
 	sp := trendSpec{Data: d, Cli: cli, Cache: &trendCache{c: trend.NewCache()}}
-	got := buildBlockMinute(name, 20261113, sp)
+	got := buildBlockMinute(name, 20261113, "", sp)
 	if got == nil {
 		t.Skipf("%s 20261113 分时取不到（站点无数据）", name)
 	}
@@ -1225,6 +1317,7 @@ func fakeSource(m *engine.Engine, d *blocks.Data) *EngineSource {
 }
 
 // TestHotSnapshotDrivesBindings doRound 末尾的快照 → 绑定只读快照，结果仍与夹具逐字节一致。
+// 2026-12-02 起一轮快照算的是**三档**（concept/style/industry），走势名单也跟着合并。
 func TestHotSnapshotDrivesBindings(t *testing.T) {
 	fx := loadPromoFixture(t)
 	d := realBlocksData(t)
@@ -1233,9 +1326,21 @@ func TestHotSnapshotDrivesBindings(t *testing.T) {
 	s.runPanesSnapshots(m) // 扫描 goroutine 里该跑的那一次
 	hot, _ := fx["hot"].(map[string]any)
 	cells, diffs := 0, []string{}
-	for _, kind := range []string{"concept", "style"} {
+	rows := hotRowsTyped(m.RowsForOutput())
+	for _, kind := range hotKinds {
 		gold, _ := hot[kind].([]any)
 		got := s.HotBlocks(kind)
+		if len(gold) == 0 && kind == KindIndustry {
+			// 行业是 Go 侧新增维度，Python 夹具里没有这一档 ⇒ 不对数值，但仍要钉
+			// 「快照里有这张表、且与就地算出来的那份一致」（漏发一档就会退回空表/概念榜）。
+			if len(got) == 0 {
+				t.Errorf("%s：快照里没有这一档（绑定拿到空表）", kind)
+			}
+			if inplace := buildHotBlocks(rows, m.Bl, kind); len(inplace) != len(got) {
+				t.Errorf("%s：快照 %d 行、就地算 %d 行，两边不同", kind, len(got), len(inplace))
+			}
+			continue
+		}
 		if len(got) != len(gold) {
 			t.Fatalf("%s：绑定读到 %d 行，夹具 %d 行", kind, len(got), len(gold))
 		}
@@ -1251,12 +1356,48 @@ func TestHotSnapshotDrivesBindings(t *testing.T) {
 	if len(diffs) > 0 {
 		t.Errorf("快照对拍 diff=%d cells=%d\n  %s", len(diffs), cells, head(diffs, 10))
 	}
+	// 名单钉子从「25 个」改成「三档各前 25 拼起来」：只钉总数等于 25 的话，
+	// 快照少发一档（或名单只拼概念档）就看不出来。
 	names := hotSnapNames()
-	if len(names) != 25 {
-		t.Errorf("快照名单 %d 个，应为 25（热度榜 concept 前 25）", len(names))
-	} else {
-		t.Logf("快照对拍 cells=%d diff=%d；名单=%d（第一个=%v cnt=%d）", cells, len(diffs),
-			len(names), names[0].Name, names[0].Cnt)
+	wantTotal := 0
+	segStart := map[string]int{}
+	for _, kind := range hotKinds {
+		segStart[kind] = wantTotal
+		wantTotal += min(len(s.HotBlocks(kind)), hotTopN)
+	}
+	if len(names) != wantTotal {
+		t.Errorf("快照名单 %d 个，应为三档各前 %d 拼起来=%d（%v）", len(names), hotTopN, wantTotal,
+			map[string]int{
+				KindConcept:  len(s.HotBlocks(KindConcept)),
+				KindStyle:    len(s.HotBlocks(KindStyle)),
+				KindIndustry: len(s.HotBlocks(KindIndustry)),
+			})
+	}
+	if len(names) > len(hotKinds)*hotTopN {
+		t.Errorf("快照名单 %d 个，超过三档上限 %d", len(names), len(hotKinds)*hotTopN)
+	}
+	// 顺序必须是 concept→style→industry，且每项都带 Kind（走势页靠它去哪张表找指数码）
+	for i, n := range names {
+		wantKind := ""
+		switch {
+		case i >= segStart[KindIndustry]:
+			wantKind = KindIndustry
+		case i >= segStart[KindStyle]:
+			wantKind = KindStyle
+		default:
+			wantKind = KindConcept
+		}
+		if n.Kind != wantKind {
+			t.Errorf("名单[%d] %q 的 kind=%q，希望 %q（名单段序=hotKinds 固定序）", i, n.Name, n.Kind, wantKind)
+		}
+		if n.Name == "" {
+			t.Errorf("名单[%d] 板块名为空", i)
+		}
+	}
+	if len(names) > 0 {
+		t.Logf("快照对拍 cells=%d diff=%d；名单=%d（第一个=%v kind=%v cnt=%d，最后一个=%v kind=%v）",
+			cells, len(diffs), len(names), names[0].Name, names[0].Kind, names[0].Cnt,
+			names[len(names)-1].Name, names[len(names)-1].Kind)
 	}
 }
 
@@ -1282,11 +1423,16 @@ func TestHotSnapshotRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 30; j++ {
-				_ = s.HotBlocks("concept")
-				_ = s.HotBlocks("style")
+				for _, kind := range hotKinds { // 三档都读一遍（快照漏发一档时这里就会读到空表）
+					_ = s.HotBlocks(kind)
+				}
 				for _, n := range hotSnapNames() {
 					if n.Name == "" {
 						t.Error("快照名单里有空名字")
+						return
+					}
+					if n.Kind == "" {
+						t.Error("快照名单里的项没有 kind（走势页拿它决定去哪张表找指数码）")
 						return
 					}
 				}

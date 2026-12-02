@@ -31,7 +31,16 @@ const (
 	CacheFile = "tdx_blocks_cache.json"
 	// CacheVer v4：sig 换成内容指纹、缓存里不再记 tdx_dir。
 	// v3 及更早的缓存是 Python/Go 从**本机通达信文件**算出来的，现在不再兼容（读也读不出那份宇宙）。
-	CacheVer = "v4"
+	// v5：多一张「行业名 -> 881xxx 指数码」表（`hy_index`，见 Data.HyIndex / parseIndustryIndexes）。
+	//     v4 那份没有这张表，行业板块在走势页连指数码都取不到，只能整体作废重建；
+	//     sig 前缀带版本号，所以升版后旧缓存一律走「在线重取」，不会半新半旧地混用。
+	// v6：**行业维度从三级（细分）改成二级**（见 hyLevelRunes）。`hy` 段每只股票的 `name` 换了一层，
+	//     于是涨停列表的 `tdx_industry` 列、板块热度与板块走势的「行业板块」档**一起**跟着变。
+	//     这份缓存与 Python 共用，所以必须整体作废重取：绝不允许 Python（三级）与 Go（二级）
+	//     在同一份文件里互相顶包——那会让两边各自读到对方那层名字，且没人会报错。
+	//     为什么非得动版本号而不是靠 sig：sig 只哈希那三份板块文件的字节，而**换层级不改文件**——
+	//     实测 v5/v6 的哈希尾巴完全相同（`48275aa4…f5a92b`），只有前缀变了。层级这件事上内容指纹是瞎的。
+	CacheVer = "v6"
 )
 
 // MarketName infoharbor/tdx 统一市场号 -> 名字。
@@ -51,8 +60,12 @@ type BlockMeta struct {
 
 // HyEntry 行业映射一条（tdxhy.cfg）。
 type HyEntry struct {
-	T    string `json:"T"`
-	X    string `json:"X"`
+	T string `json:"T"`
+	// X 是 tdxhy 里的**原始行业码**（tdxhy 自己给的层级，实测到三级）。
+	// 换行业层级（hyLevelRunes）不需要重取任何文件：`Name` 由 X 前缀现算，X 一直都在。
+	X string `json:"X"`
+	// Name 是按 `hyLevelRunes` 取到的那一层名字（2026-12-02 起 = **二级**，如 600000 → 全国性银行；
+	// 三级口径下同一只是 股份制银行）。空串 = 这只在 tdxhy 里没有 X 码或各级都查不到名。
 	Name string `json:"name"`
 }
 
@@ -73,7 +86,13 @@ type Data struct {
 	Blocks map[string]map[string]BlockMeta
 	Map    map[string]map[string][]string
 	Hy     map[string]HyEntry
-	Mkt    map[string]int
+	// HyIndex 行业名 -> 通达信行业指数代码（881xxx），来自 tdxzs3.cfg 的 881 行。
+	// 为什么单开一张表：`Hy` 是**每股一条**（一对一），拿不到"某个行业板块的指数码"，
+	// 而板块走势页要按名字取行业指数的日K/分时（实测 881083 稀土、881070 有色在 7709
+	// market=1 上日K 与 240 点分时都有）。概念/风格的码在 `Blocks[kind][name].Index`（880xxx），
+	// 行业的码只在这张表里。同名行业取先出现的那个（现场 467 个 881 名字互不重复）。
+	HyIndex map[string]string
+	Mkt     map[string]int
 
 	Order          map[string][]string // kind -> 板块名（文件顺序）
 	HyOrder        []string            // tdxhy.cfg 代码插入序
@@ -158,6 +177,53 @@ func indexFullNames(files Files) map[string]string {
 	return m
 }
 
+// hyLevelRunes / hyFallbackRunes —— 通达信行业取到哪一层。
+// X 码去掉 `X` 之后的位数就是层级：2=一级（实测 30 个）/ 4=二级（128 个）/ 6=三级（309 个）。
+//
+// **2026-12-02 定：二级**（以前是三级）。换层的理由全在现场：
+//   - 三级口径下行业名 349 个（本夹具 309），而热度榜/走势页每档只取前 25 —— 三级那种
+//     "股份制银行 / 锂 / 发行院线"单品类排出来的 25 行，跟"行业"这个词的直觉对不上；
+//     二级是"全国性银行 / 能源金属 / 影视院线"这种 128 个的档位。
+//   - 二级**每一个名字都有 881xxx 指数码**（tdxzs3 的 467 行 = 30+128+309，按 X 码位数分），
+//     所以走势页的行业行取日K/分时不需要任何退路。
+//   - 没点名要二级时会退回一级（`hyFallbackRunes`），别让那一小撮股票变成空名。
+//     实测本夹具：二级查不到的 79 只 = 三级也查不到的 79 只（那批压根没有 X 码），
+//     所以 `（未标行业）` 桶的人数不会因为换层而变。
+//
+// 换层只改这一处：`Hy[].Name` 是全项目**唯一**的行业口径出口
+// （涨停列表 `tdx_industry` ← `engine.Blocks.Industry` ← 这里；板块热度/走势的「行业板块」档同一条）。
+// `HyEntry.X` 保留的是 tdxhy 里的**原始三级码**，要回三级随时能算回来。
+const (
+	hyLevelRunes    = 4
+	hyFallbackRunes = 2
+)
+
+// parseIndustryIndexes tdxzs3.cfg 的 881xxx 行业行，拆出两张表：
+//   - x2name：X 码（第 6 列）-> 行业名，给 `Hy[code].Name` 用（按 `hyLevelRunes`/`hyFallbackRunes` 前缀查）；
+//   - name2index：行业名 -> 881xxx 指数代码，给板块走势页取行业指数日K/分时用。
+//
+// 现场（2026-12-02 冻结夹具）467 条 881 行：30 个一级（X+2）/128 个二级（X+4）/309 个三级（X+6），
+// 名字互不重复。真有重名时**先出现的赢**（与 indexFullNames 同一条纪律），不覆盖。
+func parseIndustryIndexes(files Files) (x2name, name2index map[string]string) {
+	x2name, name2index = map[string]string{}, map[string]string{}
+	lines, ok := fileLines(files, "tdxzs3.cfg")
+	if !ok {
+		return
+	}
+	for _, raw := range lines {
+		parts := strings.Split(strings.TrimSpace(raw), "|")
+		if len(parts) >= 6 && strings.HasPrefix(parts[1], "881") {
+			x2name[parts[5]] = parts[0]
+			if parts[0] != "" {
+				if _, seen := name2index[parts[0]]; !seen {
+					name2index[parts[0]] = parts[1]
+				}
+			}
+		}
+	}
+	return
+}
+
 // LoadBlocksFromFiles 解析一份**内存里的**板块包。useCache 且缓存命中则直接返回（省掉几 MB 解析）。
 // cachePath 为空则不读写磁盘缓存（供纯解析/对拍使用）。
 func LoadBlocksFromFiles(files Files, useCache bool, cachePath string) (*Data, error) {
@@ -174,6 +240,7 @@ func LoadBlocksFromFiles(files Files, useCache bool, cachePath string) (*Data, e
 		Blocks:         newBlocks(),
 		Map:            newMap(),
 		Hy:             map[string]HyEntry{},
+		HyIndex:        map[string]string{},
 		Mkt:            map[string]int{},
 		Order:          map[string][]string{"FG": {}, "GN": {}, "ZS": {}},
 		ConceptMembers: map[string][]string{},
@@ -266,16 +333,11 @@ func LoadBlocksFromFiles(files Files, useCache bool, cachePath string) (*Data, e
 		}
 	}
 
-	// 行业：tdxzs3.cfg 的 881xxx -> X 码 -> 名称
-	x2name := map[string]string{}
-	if lines, ok := fileLines(files, "tdxzs3.cfg"); ok {
-		for _, raw := range lines {
-			parts := strings.Split(strings.TrimSpace(raw), "|")
-			if len(parts) >= 6 && strings.HasPrefix(parts[1], "881") {
-				x2name[parts[5]] = parts[0]
-			}
-		}
-	}
+	// 行业：tdxzs3.cfg 的 881xxx -> X 码 -> 名称（一份 X 码表用来给每股行业取名，
+	// 一份行业名->881xxx 表用来在走势页取行业指数的日K/分时）。
+	// 取名按 `hyLevelRunes` 那一层（当前=二级），查不到退回一级；见 hyLevelRunes 的整段理由。
+	x2name, hyIndex := parseIndustryIndexes(files)
+	d.HyIndex = hyIndex
 	if lines, ok := fileLines(files, "tdxhy.cfg"); ok {
 		for _, raw := range lines {
 			parts := strings.Split(strings.TrimSpace(raw), "|")
@@ -293,7 +355,7 @@ func LoadBlocksFromFiles(files Files, useCache bool, cachePath string) (*Data, e
 				digits = xcode[1:]
 			}
 			if digits != "" {
-				for _, ln := range []int{6, 4, 2} {
+				for _, ln := range []int{hyLevelRunes, hyFallbackRunes} {
 					cand := "X" + prefixRunes(digits, ln)
 					if v, ok := x2name[cand]; ok {
 						name = v
@@ -378,16 +440,19 @@ type cacheFile struct {
 }
 
 // dataPayload 是缓存里 data 的落盘形态，与 Python 的 dict 逐字段对齐。
+// `hy_index` 是 Go 侧新增的键（Python 那份没有，读到就当不认识的键忽略）：它不是 Go 推断出来的
+// 数据，而是同一份 tdxzs3.cfg 里现取的 881xxx 代码，所以与 Python 互读不会串口径。
 type dataPayload struct {
-	Blocks map[string]map[string]BlockMeta `json:"blocks"`
-	Map    map[string]map[string][]string  `json:"map"`
-	Hy     map[string]HyEntry              `json:"hy"`
-	Mkt    map[string]int                  `json:"mkt"`
-	ReadAt string                          `json:"read_at"`
+	Blocks  map[string]map[string]BlockMeta `json:"blocks"`
+	Map     map[string]map[string][]string  `json:"map"`
+	Hy      map[string]HyEntry              `json:"hy"`
+	HyIndex map[string]string               `json:"hy_index,omitempty"`
+	Mkt     map[string]int                  `json:"mkt"`
+	ReadAt  string                          `json:"read_at"`
 }
 
 func (d *Data) payload() *dataPayload {
-	return &dataPayload{Blocks: d.Blocks, Map: d.Map, Hy: d.Hy, Mkt: d.Mkt, ReadAt: d.ReadAt}
+	return &dataPayload{Blocks: d.Blocks, Map: d.Map, Hy: d.Hy, HyIndex: d.HyIndex, Mkt: d.Mkt, ReadAt: d.ReadAt}
 }
 
 func payloadToData(p *dataPayload) *Data {
@@ -400,11 +465,14 @@ func payloadToData(p *dataPayload) *Data {
 	if p.Hy == nil {
 		p.Hy = map[string]HyEntry{}
 	}
+	if p.HyIndex == nil {
+		p.HyIndex = map[string]string{}
+	}
 	if p.Mkt == nil {
 		p.Mkt = map[string]int{}
 	}
 	d := &Data{
-		Blocks: p.Blocks, Map: p.Map, Hy: p.Hy, Mkt: p.Mkt, ReadAt: p.ReadAt,
+		Blocks: p.Blocks, Map: p.Map, Hy: p.Hy, HyIndex: p.HyIndex, Mkt: p.Mkt, ReadAt: p.ReadAt,
 		Order:          map[string][]string{"FG": {}, "GN": {}, "ZS": {}},
 		ConceptMembers: map[string][]string{},
 	}
@@ -450,8 +518,10 @@ func writeCache(path, sig string, d *Data) error {
 // 在线取不到板块文件时用它顶着，并把「上次是什么时候取的」回报出去，日志必须写清。
 // 注意这不是「本机通达信数据」：它是由在线字节解析出来的结果缓存。
 //
-// 但 **v4 之前的缓存一律拒用**：那些 `sig` 是三个本机文件的 mtime、`tdx_dir` 指向安装目录，
-// 也就是「宇宙来自本机文件」的凭证。留着它，删掉本机读取就只是做样子。
+// 但 **当前 `CacheVer` 之前的缓存一律拒用**：v5 及更早那份 `hy.name` 是**三级**行业名
+// （2026-12-02 改成二级，见 hyLevelRunes）；v4 及更早连 `hy_index`（行业名 -> 881xxx）都没有，行业板块在
+// 走势页连指数码都取不到；再往前（v3 及更早）那些 `sig` 是三个本机文件的 mtime、`tdx_dir`
+// 指向安装目录，也就是「宇宙来自本机文件」的凭证。留着它们，删掉本机读取就只是做样子。
 func LoadStaleCache(path string) (*Data, string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -462,7 +532,7 @@ func LoadStaleCache(path string) (*Data, string, error) {
 		return nil, "", fmt.Errorf("板块缓存读不出：%s", path)
 	}
 	if !strings.HasPrefix(c.Sig, CacheVer+":") {
-		return nil, "", fmt.Errorf("板块缓存是旧格式（sig=%q，没有 %s 前缀）：那份宇宙来自本机通达信文件，已不再使用", c.Sig, CacheVer)
+		return nil, "", fmt.Errorf("板块缓存是旧格式（sig=%q，没有 %s 前缀）：旧宇宙要么来自本机通达信文件（已不再读），要么缺行业指数码表 hy_index，要么行业名是旧层级（三级），一律重建", c.Sig, CacheVer)
 	}
 	return payloadToData(c.Data), c.FetchedAt, nil
 }

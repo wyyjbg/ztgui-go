@@ -2,7 +2,7 @@
 # package.ps1 —— 打**二进制**分发包：Windows x86_64 与 macOS（arm64 + x86_64）
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\package.ps1
-#   可选：-GoRoot C:\go127\go  -OutDir dist  -Stamp 20261201  -SkipWails  -WindowsArm64
+#   可选：-GoRoot C:\go127\go  -OutDir dist  -Stamp 20261201  -Version 0.11  -SkipWails  -WindowsArm64
 #
 # 三条硬规矩（跟 scripts\build.ps1 一致）：
 #   1. 必须 -tags production，否则编出来的东西判定口径不对；
@@ -15,7 +15,7 @@ param(
   [string]$GoRoot = 'C:\go127\go',
   [string]$OutDir = 'dist',
   [string]$Stamp  = (Get-Date -Format 'yyyyMMdd'),
-  [string]$Version = '0.1',
+  [string]$Version = '0.11',
   [switch]$SkipWails,
   [switch]$WindowsArm64
 )
@@ -129,7 +129,32 @@ $lines.Add("ztgui（Go 版）二进制分发包  版本 v$Version")
 $lines.Add("构建时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')")
 $lines.Add("Go 工具链：$(go version)")
 $lines.Add("编译标签：CGO_ENABLED=0  GOFLAGS=-mod=vendor  tags=production" + $(if ($SkipWails) { '' } else { '（回滚口 tags=wailsui production）' }))
-$lines.Add("源码：$src（非 git 仓库，没有提交号；构建时间即版本）")
+# 这一句以前写死「非 git 仓库，没有提交号」——发 v0.1 之后仓库就是 git 仓库了，再写就是谎话。
+# 现在读真号：短 SHA + 指到这个提交上的标签（如果有）+ 工作区是否干净。
+# 现场坑：发布包是**先打 tag 再打包**的，所以标签在、工作区干净这两条同时成立才说明
+# 「这包就是那个提交编出来的」；少一个就得在 Release 正文里说清楚是哪一次构建。
+$gitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
+if (-not $gitExe) {
+  foreach ($cand in @((Join-Path $env:ProgramFiles 'Git\cmd\git.exe'), (Join-Path ${env:ProgramFiles(x86)} 'Git\cmd\git.exe'))) {
+    if ($cand -and (Test-Path $cand)) { $gitExe = $cand; break }
+  }
+}
+$srcLine = "源码：$src"
+if ($gitExe) {
+  $sha = ((& $gitExe -C $repo rev-parse --short HEAD 2>$null) | Out-String).Trim()
+  if ($sha) {
+    $onTag = ((& $gitExe -C $repo describe --tags --exact-match HEAD 2>$null) | Out-String).Trim()
+    $dirty = ((& $gitExe -C $repo status --porcelain 2>$null) | Out-String).Trim()
+    $srcLine += "  git $sha"
+    if ($onTag) { $srcLine += "（标签 $onTag）" }
+    $srcLine += $(if ($dirty) { '  工作区有未提交改动（包内容与该提交不完全一致）' } else { '  工作区干净' })
+  } else {
+    $srcLine += '（git 里读不出提交号）'
+  }
+} else {
+  $srcLine += '（机器上找不到 git，提交号未记录）'
+}
+$lines.Add($srcLine)
 $lines.Add("")
 $lines.Add("== 每个文件 ==")
 foreach ($f in Get-ChildItem -Recurse -File $stage | Sort-Object FullName) {

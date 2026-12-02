@@ -607,3 +607,84 @@ func TestAppPromotionFallbacks(t *testing.T) {
 		t.Fatalf("走后备后 PromoCurve() 点数不对")
 	}
 }
+
+// ---------------- --dump-panels 的产物（panels_dump.go）----------------
+
+// dumpStub 只喂 panels_dump.go 那四个接口断言要的方法（不联网、不碰引擎），
+// 让「落盘那份 JSON 的形状」能被单独钉住。
+type dumpStub struct {
+	hot   map[string][]map[string]any
+	trend []map[string]any
+}
+
+func (d dumpStub) Promotion() map[string]any  { return map[string]any{"prev_date": "20261112"} }
+func (d dumpStub) PromoCurve() map[string]any { return map[string]any{"points": []any{}} }
+func (d dumpStub) HotBlocks(kind string) []map[string]any {
+	return d.hot[kind]
+}
+func (d dumpStub) BlockTrend(days int, src string, online bool) []map[string]any { return d.trend }
+
+// TestPanelsDumpHotHasThreeKinds 对拍落盘文件里 `hot` 必须带 **concept/style/industry 三键**。
+//
+// 现场问题：`--dump-panels` 是 tools\go_panels_parity.py 唯一的输入。加第三档那天，
+// 如果这份 dump 还只写两键，Go 侧的界面明明算出了三档、对拍文件里却看不见 ⇒
+// 「行业榜算了但没人核对」会一路漂到发布。反过来，三键也不能是三份概念榜的复制
+// （每键都得是对应 kind 调出来的那份）。
+func TestPanelsDumpHotHasThreeKinds(t *testing.T) {
+	hot := map[string][]map[string]any{}
+	for _, kind := range hotKinds {
+		hot[kind] = []map[string]any{{"name": "榜-" + kind, "cnt": 1, "codes": "甲"}}
+	}
+	path := filepath.Join(t.TempDir(), "panels.json")
+	if err := DumpPanels(dumpStub{hot: hot,
+		trend: []map[string]any{{"key": "concept|聚氨酯", "kind": KindConcept, "name": "聚氨酯"}},
+	}, path, 100, "auto", false); err != nil {
+		t.Fatalf("DumpPanels：%v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读回 %s：%v", filepath.Base(path), err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("dump 不是合法 JSON：%v", err)
+	}
+	hotOut, ok := out["hot"].(map[string]any)
+	if !ok {
+		t.Fatalf("out[\"hot\"] 不是 object：%#v", out["hot"])
+	}
+	if len(hotOut) != len(hotKinds) {
+		t.Errorf("hot 有 %d 键（要 %d 键）：%v", len(hotOut), len(hotKinds), keysOf(hotOut))
+	}
+	for _, kind := range hotKinds {
+		rows, ok := hotOut[kind].([]any)
+		if !ok || len(rows) != 1 {
+			t.Errorf("hot.%s 应为 1 行的数组，得 %#v", kind, hotOut[kind])
+			continue
+		}
+		row, _ := rows[0].(map[string]any)
+		if row["name"] != "榜-"+kind {
+			t.Errorf("hot.%s 的内容是 %v，不是这一档自己调出来的那份（三键不许是同一张榜的复制）", kind, row)
+		}
+	}
+	// trend 段原样透传（对拍的另一半，别在这里改形态）
+	if tr, ok := out["trend"].([]any); !ok || len(tr) != 1 {
+		t.Errorf("out[\"trend\"] 应为 1 行的数组，得 %#v", out["trend"])
+	}
+
+	// 缺绑定时必须**不落盘**并在 error 里点名（对拍脚本不能读到半份文件）
+	path2 := filepath.Join(t.TempDir(), "half.json")
+	if err := DumpPanels(dumpNoHot{}, path2, 100, "auto", false); err == nil {
+		t.Error("缺 App.HotBlocks 时 DumpPanels 应当报错，却没报")
+	}
+	if _, err := os.Stat(path2); !os.IsNotExist(err) {
+		t.Errorf("缺绑定时不该写出 %s（对拍会读到半份文件）", filepath.Base(path2))
+	}
+}
+
+// dumpNoHot 少一个 HotBlocks 的桩：钉 panels_dump.go 的 `missing` 那条路。
+type dumpNoHot struct{}
+
+func (dumpNoHot) Promotion() map[string]any                                     { return map[string]any{} }
+func (dumpNoHot) PromoCurve() map[string]any                                    { return map[string]any{} }
+func (dumpNoHot) BlockTrend(days int, src string, online bool) []map[string]any { return nil }

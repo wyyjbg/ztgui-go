@@ -228,7 +228,7 @@ func (u *uiRuntime) statusBarInto(c *ui.Context) {
 	})
 }
 
-// onTrendTab 当前是不是「概念100日走势」页。
+// onTrendTab 当前是不是「板块走势」页（原「概念100日走势」）。
 // 2026-12-01 按用户要求：这一页右侧分时图上的说明文字（顶部「当日分时 · 日期 … 源 …」标题行、
 // 底部「纵轴以昨收为零轴 …」那条）都不画，让图本身占满注意力（见 charts.go::paintMinute）。
 // 涨停列表那页**照旧**画——那一页上方只剩详情句，日期/来源还得靠这行说清楚。
@@ -236,7 +236,7 @@ func (u *uiRuntime) onTrendTab() bool {
 	return u.m.tab >= 0 && u.m.tab < len(u.m.tabsOn) && u.m.tabsOn[u.m.tab] == tabTrend
 }
 
-// sideVisible 右侧详情/图表只在「涨停列表」和「概念100日走势」两页显示
+// sideVisible 右侧详情/图表只在「涨停列表」和「板块走势」两页显示
 // （与旧口完全一致：app.js:1426 SIDE_TABS + style.css:75 #side.hide，
 // frontend_check.mjs:1013-1021 就是钉这条的）。
 func (u *uiRuntime) sideVisible() bool {

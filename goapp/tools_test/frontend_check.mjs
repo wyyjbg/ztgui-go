@@ -1,5 +1,5 @@
 // tools_test/frontend_check.mjs —— 前端静态检查 + table.js 增量渲染 + 三个页签
-// （晋级率 / 板块热度 / 概念100日走势）的文案、控件、画图形态、刷新时机离线自检。
+// （晋级率 / 板块热度 / 板块走势）的文案、控件、画图形态、刷新时机离线自检。
 //
 // 不依赖浏览器：自带 DOM / canvas 垫片 + 一份按 goapp/API.md §4.1 契约写的 Go 桩。
 // 跑法（cwd = goapp）：
@@ -77,9 +77,11 @@ ok('页签「晋级率曲线」照 zt_gui.py:700（旧「晋级率」已改）',
   !idx.includes('<button data-tab="promo">晋级率</button>'));
 ok('页签「板块热度」照 zt_gui.py:721',
   idx.includes('<button data-tab="heat">板块热度</button>'));
-ok('页签「概念100日走势」照 zt_gui.py:743（旧「概念走势」已改）',
-  idx.includes('<button data-tab="trend">概念100日走势</button>') &&
-  !idx.includes('<button data-tab="trend">概念走势</button>'));
+// 页签名 2026-12-02：这一页的行集合是概念/风格/行业三档各前 25 合并，「概念」不再覆盖整页
+// ⇒ 白名单换成「板块走势」，旧的「概念100日走势」进黑名单（data-tab="trend" 这些键没动）。
+ok('页签「板块走势」（旧「概念100日走势」已改名）',
+  idx.includes('<button data-tab="trend">板块走势</button>') &&
+  !idx.includes('<button data-tab="trend">概念100日走势</button>'));
 // 顶部统计条第二行（zt_gui.py:663-669）
 ok('有 #promoLbl / #promoNote', idx.includes('id="promoLbl"') && idx.includes('id="promoNote"'));
 ok('#promoLbl 初始文案「晋级率：计算中…」', idx.includes('晋级率：计算中…'));
@@ -93,9 +95,17 @@ ok('曲线页默认：小样本不勾、右轴勾',
 ok('曲线页口径说明',
   idx.includes('口径：某分钟仍封在涨停上的昨日 n 板只数 ÷ 昨日 n 板只数（分母固定）'));
 ok('曲线页 #curveNote', idx.includes('id="curveNote"'));
-// 热度页（zt_gui.py:720-739）
-ok('热度页 概念/风格 单选（默认概念）',
-  /name="hotKind" value="concept" checked/.test(idx) && /name="hotKind" value="style"/.test(idx));
+// 热度页（zt_gui.py:720-739；2026-12-02 加第三档「行业板块」+ 页内口径小字 #hotNote）
+ok('热度页 概念/风格/行业 三档单选（checked 仍留在 concept）',
+  /name="hotKind" value="concept" checked/.test(idx) &&
+  /name="hotKind" value="style"/.test(idx) &&
+  /name="hotKind" value="industry"/.test(idx) &&
+  !/name="hotKind" value="style"[^>]*checked/.test(idx) &&
+  !/name="hotKind" value="industry"[^>]*checked/.test(idx));
+ok('热度页三档的中文标签（概念板块/风格板块/行业板块）',
+  ['>概念板块<', '>风格板块<', '>行业板块<'].every(t => idx.includes(t)));
+ok('热度页有 #hotNote（单选下面那行页内口径小字，文案归 present.HotKindNote）',
+  idx.includes('id="hotNote"'));
 ok('热度页提示文案', idx.includes('双击某个板块 → 看它的 100 日日K走势'));
 ok('热度页只有 #tblHot（无 canvas）', idx.includes('id="tblHot"') && !/<canvas id="cvHeat"/.test(idx));
 // 走势页（zt_gui.py:741-799）
@@ -118,7 +128,7 @@ ok('走势页 叠加对比全部（默认不勾）+ 重新取数',
 ok('走势页只剩 #tblTrend（页面中间的 #cvTrend 已删）+ #trBusy / #trendNote',
   ['trBusy', 'tblTrend', 'trendNote'].every(i => idx.includes('id="' + i + '"')) &&
   !idx.includes('id="cvTrend"') && !idx.includes('class="split"'));
-ok('概念图的落点换成右侧两张：分时→#cvMinute、日K→#cvDay（drawTrend 里都在）',
+ok('板块图的落点换成右侧两张：分时→#cvMinute、日K→#cvDay（drawTrend 里都在）',
   (function () {
     const m = app.match(/function drawTrend\(\)\s*\{[\s\S]*?\n  \}/);
     return !!m && m[0].includes("$('#cvMinute')") && m[0].includes("$('#cvDay')") &&
@@ -127,6 +137,9 @@ ok('概念图的落点换成右侧两张：分时→#cvMinute、日K→#cvDay（
 ok('走势页初始 note 文案：一律在线（不再写「优先本机通达信板块指数」）',
   idx.includes('数据一律走 7709 在线（与列表同口径，本机 vipdoc 已不再读）') &&
   !idx.includes('默认优先本机通达信板块指数'));
+ok('走势页初始 note 说「该板块当日分时」（这一页三档共用，不再写「该概念」）',
+  idx.includes('右侧上图=该板块当日分时（7709）') &&
+  !idx.includes('右侧上图=该概念当日分时'));
 // 三页不许出现 Python 没有的控件
 ok('三页没有日期选择控件 / 额外按钮',
   !/id="hotDate"|type="date"|id="btnHot"|id="btnPromo"/.test(idx));
@@ -292,7 +305,9 @@ globalThis.window = globalThis;
     (RADIOS[group] = RADIOS[group] || []).push(e);
     return e;
   }
+  // 三档单选：少了第三档，onEach('input[name="hotKind"]') 就拿不到 industry（切档的 onchange 也永远不会被挂上）
   radio('hotKind', 'concept', true); radio('hotKind', 'style', false);
+  radio('hotKind', 'industry', false);
   radio('trDays', '60', false); radio('trDays', '100', true);
   radio('trDays', '180', false); radio('trDays', '250', false);
   radio('trSrc', 'auto', true); radio('trSrc', 'tdx7709', false);
@@ -309,7 +324,7 @@ globalThis.window = globalThis;
   ['#status', '#rowsMeta', '#footLeft', '#footRight', '#phaseMeta', '#identBox', '#logBox',
     '#chartTitle', '#chartMeta', '#sideInfo', '#cvMinute', '#cvDay', '#cvPromo', '#side',
     '#tblRows', '#tblPhase', '#tblEvents', '#tblHot', '#tblTrend', '#promoLbl', '#promoNote',
-    '#curveSmall', '#curveZt', '#curveNote', '#trendNote', '#trBusy', '#btnStart', '#btnStop',
+    '#curveSmall', '#curveZt', '#curveNote', '#trendNote', '#hotNote', '#trBusy', '#btnStart', '#btnStop',
     '#mode', '#btnCycle', '#cycleDays', '#btnCharts', '#filter', '#btnCsv', '#trOnline',
     '#trOverlay', '#btnTrend'].forEach(s => reg(s));
   globalThis.document = {
@@ -503,16 +518,24 @@ const STUB_CURVE = GRID.map((m, i) => ({
 }));
 function okOf(i) { return i < 60 ? 9 : (i === 60 ? 12 : (i < 120 ? 10 : 7)); }
 
-const TREND_NAMES = ['新能源车', '短剧游戏', 'AI应用'];
+// 热度榜三档。TREND_NAMES 里特意放一个「聚氨酯」：三级口径那天的真站点上它**同时**是概念板块名和
+// 行业板块名（还有 跨境电商 / 燃料电池），三档合并进一张走势表之后 name 就不唯一了 ——
+// 走势表的主键因此从 name 换成 kind|name（api.TrendRowKey），下面 TREND_ROWS 也成对放着它。
+const TREND_NAMES = ['新能源车', '短剧游戏', 'AI应用', '聚氨酯'];
 const HOT_CONCEPT = TREND_NAMES.map((n, i) => ({
   name: n, cnt: 25 - i, codes: '甲股(5257万) 乙股(4726万)'
-})).concat(Array.from({ length: 22 }, (_, i) => ({
-  name: '概念' + String(i + 4).padStart(2, '0'), cnt: 22 - i,
+})).concat(Array.from({ length: 21 }, (_, i) => ({
+  name: '概念' + String(i + 5).padStart(2, '0'), cnt: 21 - i,
   codes: i === 0 ? '' : '丙股(123万)'                      // codes 可能为空（截断列匹配不上）
 })));
 const HOT_STYLE = Array.from({ length: 25 }, (_, i) => ({
   name: '风格' + String(i + 1).padStart(2, '0'), cnt: 25 - i, codes: '丁股(50万)'
 }));
+// 行业档：榜首放「聚氨酯」（与概念档同名），用来验「同名跨档不顶包」这条路。
+const HOT_INDUSTRY = [{ name: '聚氨酯', cnt: 25, codes: '万华化学(1.2亿) 红宝丽(2100万)' }]
+  .concat(Array.from({ length: 24 }, (_, i) => ({
+    name: '行业' + String(i + 1).padStart(2, '0'), cnt: 24 - i, codes: '戊股(80万)'
+  })));
 function barsOf(n, base, step) {
   const out = [];
   for (let i = 0; i < n; i++) {
@@ -524,9 +547,30 @@ function barsOf(n, base, step) {
   }
   return out;
 }
+// trendStub：一条「通达信 7709 在线」走势行的公共骨架（只为少写重复字段；口径字段一个没省）。
+function trendStub(o) {
+  const base = 600 + (String(o.code).charCodeAt(6) || 0);
+  return Object.assign({
+    cnt: 10, label: '通达信 ' + o.code + '（7709 在线K线）', src: '通达信7709', via: '7709',
+    how: 'gn', range: '[20260901, 20261020]', live: 50, note: '', bars: barsOf(50, base, 1),
+    s: {
+      n: 50, last: base + 49, today: o.today, up_today: 60, down_today: 20, breadth20: 30,
+      chg5: 1.0, chg20: -2.0, chg60: null, chg: 5.0, hi: base + 60, lo: base - 10,
+      from_hi: -1.5, from_lo: 5.0, ma5: base + 40, ma20: base + 30, above_ma20: true,
+      up_run: 1, down_run: 0, new_hi: false, range: '2026-09-01~2026-10-20'
+    }
+  }, o);
+}
+// 走势页的行 = BlockTrend 的原样返回（wire 结构没动）。2026-12-02 起后端每行带
+// kind（口径码）与 key（= api.TrendRowKey(kind,name)）；这里**故意**三种写法都留一份：
+//   ① kind+key 都给（新能源车 / concept|聚氨酯）
+//   ② 只给 kind，key 由 trendRows() 兜出来（行业聚氨酯 / theme 那行）
+//   ③ 两个都不给（短剧游戏 / AI应用，模拟旧夹具）→ 必须兜成 concept 档 + kind|name
+// 这样「兜底副本与后端拼的是同一个值」才算被钉住。
 const TREND_ROWS = [
   {
-    name: '新能源车', cnt: 25, label: '通达信 880951（7709 在线K线）', src: '通达信7709',
+    name: '新能源车', kind: 'concept', key: 'concept|新能源车',
+    cnt: 25, label: '通达信 880951（7709 在线K线）', src: '通达信7709',
     via: '7709', code: '880951', how: 'gn', range: '[20260901, 20261020]', live: 50, note: '',
     bars: barsOf(50, 1000, 1),
     s: {
@@ -537,6 +581,7 @@ const TREND_ROWS = [
     }
   },
   {
+    // ③ 没有 kind / key：trendRows() 要兜成 kind='concept'、key='concept|短剧游戏'
     name: '短剧游戏', cnt: 24, label: '通达信 880553（本机日线+7709在线补）', src: '通达信+7709',
     via: 'vipdoc+fill', code: '880553', how: 'gn', range: '[20260901, 20261018]', live: 2,
     note: '最近 2 根由 7709 分笔在线补出（OHLC 已核对，量额未取）',
@@ -549,6 +594,7 @@ const TREND_ROWS = [
     }
   },
   {
+    // ③ 没有 kind / key：兜成 concept 档（东财那条退路本来就只对概念有效）
     name: 'AI应用', cnt: 23, label: '东财 BK1000 人工智能', src: '东财', via: 'em',
     code: 'BK1000', how: 'stem', range: '[20260901, 20261020]', live: 0, note: '',
     bars: barsOf(50, 500, 2),
@@ -558,7 +604,31 @@ const TREND_ROWS = [
       from_lo: 20.0, ma5: 590.0, ma20: 570.0, above_ma20: null, up_run: 1, down_run: 0,
       new_hi: false, range: '2026-09-01~2026-10-20'
     }
-  }
+  },
+  trendStub({
+    // ② 只给 kind：key 由 trendRows() 兜出 industry|聚氨酯 —— 与上面概念档的同名行**并存**
+    name: '聚氨酯', kind: 'industry', code: '881056', how: 'hy', cnt: 12, today: 3.0,
+    label: '通达信 881056（7709 在线K线）'
+  }),
+  {
+    // ① kind + key 都给：同名的另一档（概念）。两行的 name 一样、key 不一样，
+    //    老代码用 name 当主键时这两行会互相顶掉（表里只剩一行、选中还会串）。
+    name: '聚氨酯', kind: 'concept', key: 'concept|聚氨酯',
+    cnt: 25, label: '通达信 880551（7709 在线K线）', src: '通达信7709',
+    via: '7709', code: '880551', how: 'gn', range: '[20260901, 20261020]', live: 50, note: '',
+    bars: barsOf(50, 700, 1),
+    s: {
+      n: 50, last: 749, today: 1.0, up_today: 66, down_today: 54, breadth20: 55,
+      chg5: 1.0, chg20: -2.0, chg60: null, chg: 7.0, hi: 760, lo: 690, from_hi: -1.5,
+      from_lo: 5, ma5: 740, ma20: 730, above_ma20: true, up_run: 1, down_run: 0,
+      new_hi: false, range: '2026-09-01~2026-10-20'
+    }
+  },
+  trendStub({
+    // 未知口径码：类型列**原样显示**（不许静默变成「概念」），key 兜成 theme|储能
+    name: '储能', kind: 'theme', code: '880730', cnt: 9, today: -1.25,
+    label: '通达信 880730（7709 在线K线）'
+  })
 ];
 const MINUTE = {
   name: '新能源车', code: '880951', date: 20261113, prev: 1000, prev_src: '本机日线',
@@ -584,15 +654,19 @@ const STUB = {
   ChartDay: () => ({ bars: [] }),
   Promotion: () => STUB_PROMO,
   PromoCurve: () => ({ points: STUB_CURVE }),
-  HotBlocks: kind => (kind === 'style' ? HOT_STYLE : HOT_CONCEPT),
+  // 三档分开给：**不能**再写「非 style 即 concept」——那正是本次要消灭的坑
+  // （后端 HotBlocks 对未知 kind 返回空表，桩要是替它兜成概念榜，这条就永远暴露不出来）。
+  HotBlocks: kind => (kind === 'style' ? HOT_STYLE : (kind === 'industry' ? HOT_INDUSTRY : (kind === 'concept' ? HOT_CONCEPT : []))),
   BlockTrend: (days, src, online) => {
     BUSY_AT_CALL.BlockTrend = document.querySelector('#trBusy').textContent;
     STUB.__args.BlockTrend = { days, src, online };
     return TREND_ROWS;
   },
-  BlockMinute: name => {
+  BlockMinute: (name, date, kind) => {
     STUB.__args.minNames = (STUB.__args.minNames || []).concat([name]);
-    return name === '新能源车' ? MINUTE : null;
+    STUB.__args.minCalls = (STUB.__args.minCalls || []).concat([{ name, date, kind }]);
+    // 只认 (板块名, 档)：把 kind|name 整串当 name 传进来、或者档传错，这里就拿不到分时。
+    return (name === '新能源车' && kind === 'concept') ? MINUTE : null;
   },
   __args: {}
 };
@@ -819,17 +893,50 @@ ok('涨停家数列右对齐；codes 列左对齐/720px/不换行（Tk 只裁剪
   P.tblHot.cols[2].align === 'left' && P.tblHot.cols[2].w === '720px' &&
   !P.tblHot.cols[2].cls && hotBody.children[0].children[2].className === '');
 eq('codes 为空就留空（不自己补占位符）',
-  hotBody.children[3].children[2].innerHTML, '');
-eq('概念/风格切换（默认概念）', P.HOT.kind, 'concept');
+  hotBody.children[4].children[2].innerHTML, '');      // 第 5 行才是那份 codes:'' 的填充行
+eq('默认档仍是概念（三档单选里 checked 留在 concept）', P.HOT.kind, 'concept');
+// 一次取三档（Wails 口的节奏：切档只重渲染；MyGo 口是按档取、切档立刻重取——两边差异故意保留）
+eq('每窗口取三档 HotBlocks：boot 一轮 + syncPanes(true) 一轮',
+  CALLS.filter(c => c.name === 'HotBlocks').map(c => c.args[0]).join(','),
+  'concept,style,industry,concept,style,industry');
+const concept0 = document.__RADIOS.hotKind[0];
+ok('HotBlocks 对未知 kind 给空表（不再「非 style 即 concept」）',
+  (STUB.HotBlocks('bogus') || []).length === 0 && (STUB.HotBlocks('') || []).length === 0);
 const hotCallsBefore = callsOf('HotBlocks').length;
 const styleRadio = document.__RADIOS.hotKind[1];
+const industryRadio = document.__RADIOS.hotKind[2];
 styleRadio.checked = true; styleRadio.onchange();
 eq('切到风格后重渲染', P.tblHot.count(), 25);
 eq('风格榜第一行是 风格01', P.tblHot.tb.children[0].dataset.k, '风格01');
 ok('切换 kind 只重渲染，不再请求（Python 的 render_hot 读缓存）',
   callsOf('HotBlocks').length === hotCallsBefore, 'before=' + hotCallsBefore + ' after=' + callsOf('HotBlocks').length);
+industryRadio.checked = true; industryRadio.onchange();
+eq('切到行业后重渲染（第三档拿得到自己的榜，不是概念榜）', P.tblHot.count(), 25);
+eq('行业榜第一行是 聚氨酯（行业档自己的榜首）', P.tblHot.tb.children[0].dataset.k, '聚氨酯');
+ok('行业档不是概念榜的顶包（第一行名字与只数都来自 industry）',
+  P.tblHot.rows()[0].codes === '万华化学(1.2亿) 红宝丽(2100万)' && P.tblHot.rows()[0].cnt === 25,
+  JSON.stringify(P.tblHot.rows()[0]));
+// 页内口径小字 #hotNote：文案与 present.HotKindNote 逐字一致（Go 侧 present.TestHotKindNote 钉另一半）
+const NOTE_INDUSTRY = '行业互斥：同一只股票只归一个行业，各组相加=当日封板只数；与概念/风格榜不可横比';
+const NOTE_OVERLAP = '板块可重叠：一只涨停股会同时算进多个板块，各组相加会超过当日封板只数';
+eq('#hotNote = present.HotKindNote(industry)', document.querySelector('#hotNote').textContent, NOTE_INDUSTRY);
+styleRadio.checked = true; P.HOT.kind = 'style'; P.renderHot();
+eq('#hotNote = present.HotKindNote(style)', document.querySelector('#hotNote').textContent, NOTE_OVERLAP);
+concept0.checked = true; P.HOT.kind = 'concept'; P.renderHot();
+eq('#hotNote = present.HotKindNote(concept)', document.querySelector('#hotNote').textContent, NOTE_OVERLAP);
+eq('hotKindNote(未知档) 给空串（不硬选一句顶上）', P.hotKindNote('bogus'), '');
+eq('#hotNote 空串时不占行（textContent 空 + hidden）', (function () {
+  const keep = P.HOT.kind;
+  P.HOT.kind = 'bogus'; P.renderHot();
+  const el = document.querySelector('#hotNote');
+  const got = (el.textContent || '') + '|hidden=' + (el.hidden === true);
+  P.HOT.kind = keep; P.renderHot();
+  return got;
+})(), '|hidden=true');
+eq('hotKindNote(三档) 逐字对账', [P.hotKindNote('concept'), P.hotKindNote('style'), P.hotKindNote('industry')].join('#'),
+  NOTE_OVERLAP + '#' + NOTE_OVERLAP + '#' + NOTE_INDUSTRY);
 
-/* ---- 概念100日走势：懒加载 ---- */
+/* ---- 板块走势：懒加载 + 14 列 + 行主键 kind|name ---- */
 eq('进走势页之前不调 BlockTrend（懒加载）', callsOf('BlockTrend').length, 0);
 P.selectTab('trend');
 eq('进入该页才调 BlockTrend', callsOf('BlockTrend').length, 1);
@@ -839,51 +946,87 @@ eq('完成后 busy 清空', document.querySelector('#trBusy').textContent, '');
 const cargs = STUB.__args.BlockTrend;
 ok('BlockTrend 参数 = (回看天数, 数据源, 联网)',
   cargs.days === 100 && cargs.src === 'auto' && cargs.online === true, JSON.stringify(cargs));
-eq('走势表 13 列表头', P.tblTrend.cols.map(c => c.t).join(','),
-  '概念,涨停,来源,指数,区间,区间%,20日%,5日%,今日%,距高点%,MA20,涨/跌,宽度20d');
-eq('走势表列宽照 Python:777-783', P.tblTrend.cols.map(c => c.w).join(','),
-  '96px,36px,60px,54px,104px,56px,52px,52px,52px,58px,40px,60px,52px');
-eq('走势表锚点 左/右/中', P.tblTrend.cols.map(c => c.align).join(','),
-  'left,right,center,left,left,right,right,right,right,right,center,right,right');
-eq('走势表行数', P.tblTrend.count(), 3);
+// 列集合是界面契约：逐列对齐 present.TrendColumns（列宽也在那儿，别在这儿随手改）
+eq('走势表 14 列表头（第一列「板块」、第二列「类型」）', P.tblTrend.cols.map(c => c.t).join(','),
+  '板块,类型,涨停,来源,指数,区间,区间%,20日%,5日%,今日%,距高点%,MA20,涨/跌,宽度20d');
+eq('走势表列宽照 present.TrendColumns', P.tblTrend.cols.map(c => c.w).join(','),
+  '96px,48px,36px,60px,72px,104px,56px,52px,52px,52px,58px,40px,60px,52px'); // 指数 54→72：要能整串读出 880xxx/881xxx
+eq('走势表锚点（类型列居中）', P.tblTrend.cols.map(c => c.align).join(','),
+  'left,center,right,center,left,left,right,right,right,right,right,center,right,right');
+eq('走势表主键 = key（不是 name）', P.ZT_TABLES.trend.key, 'key');
+eq('走势表列 key', P.tblTrend.cols.map(c => c.k).join(','),
+  'name,kind,cnt,src,code,rng,chg,c20,c5,td,hi,ma,br,bw');
+ok('走势表列头仍不可点（Python 没绑 command；加列也没顺手开排序）', P.tblTrend.headCells[0].onclick === undefined);
+eq('走势表行数（三档合并后同名两行都在：用 name 当主键时只剩 5 行）', P.tblTrend.count(), 6);
+// 主键就是 kind|name：三处缺 kind/缺 key 的桩行必须兜出与后端**同一个值**
+eq('走势表行主键（含兜底：缺 kind→concept、缺 key→kind|name）',
+  P.tblTrend.rows().map(r => r.key).join(','),
+  'concept|新能源车,concept|短剧游戏,concept|AI应用,industry|聚氨酯,concept|聚氨酯,theme|储能');
+eq('类型列：行业档', P.tblTrend.tb.children[3].children[1].innerHTML, '行业');
+eq('类型列：未知码原样显示（不静默变「概念」）', P.tblTrend.tb.children[5].children[1].innerHTML, 'theme');
+eq('类型列：缺 kind 的桩行兜成 概念', P.tblTrend.tb.children[1].children[1].innerHTML, '概念');
+eq('类型列文案与 present.KindLabel 逐字对账',
+  ['concept', 'style', 'industry', 'theme', ''].map(k => P.ztCell({ k: 'kind', sem: 'kind' }, { kind: k }).text).join('|'),
+  '概念|风格|行业|theme|-');
 const tr1 = P.tblTrend.tb.children[0].children;
-eq("区间% 用 '%+.2f'", tr1[5].innerHTML, '+12.50');
-eq('20日% 负数', tr1[6].innerHTML, '-3.25');
-eq('5日% 零也带 +', tr1[7].innerHTML, '+0.00');
-eq('距高点%', tr1[9].innerHTML, '-8.05');
-eq('MA20 列 上/下', tr1[10].innerHTML, '上');
-eq('涨/跌 = up_today/down_today', tr1[11].innerHTML, '108/974');
-eq('宽度20d = %.0f%%', tr1[12].innerHTML, '10%');
-eq('第 2 行 MA20=下', P.tblTrend.tb.children[1].children[10].innerHTML, '下');
-eq('第 3 行 涨/跌 缺字段 → -', P.tblTrend.tb.children[2].children[11].innerHTML, '-');
-eq('第 3 行 宽度20d 缺字段 → -', P.tblTrend.tb.children[2].children[12].innerHTML, '-');
-eq('区间列取 s.range', tr1[4].innerHTML, '2026-09-01~2026-10-20');
+eq("区间% 用 '%+.2f'", tr1[6].innerHTML, '+12.50');
+eq('20日% 负数', tr1[7].innerHTML, '-3.25');
+eq('5日% 零也带 +', tr1[8].innerHTML, '+0.00');
+eq('距高点%', tr1[10].innerHTML, '-8.05');
+eq('MA20 列 上/下', tr1[11].innerHTML, '上');
+eq('涨/跌 = up_today/down_today', tr1[12].innerHTML, '108/974');
+eq('宽度20d = %.0f%%', tr1[13].innerHTML, '10%');
+eq('第 2 行 MA20=下', P.tblTrend.tb.children[1].children[11].innerHTML, '下');
+eq('第 3 行 涨/跌 缺字段 → -', P.tblTrend.tb.children[2].children[12].innerHTML, '-');
+eq('第 3 行 宽度20d 缺字段 → -', P.tblTrend.tb.children[2].children[13].innerHTML, '-');
+eq('区间列取 s.range', tr1[5].innerHTML, '2026-09-01~2026-10-20');
+eq('第一列还是板块名（不是 kind|name）', tr1[0].innerHTML, '新能源车');
 // 2026-11-28 取数清理：note 里不再有「本机 vipdoc N 个」与「本机日线 + 7709 分笔逐日补根」两句话
-const WANT_TREND_NOTE = '口径：通达信板块指数 880xxx 共 2 个（7709 在线K线 1 个：含当天那根、每根带板块涨/跌家数）；' +
-  '东财 BKxxxx（联网，是东财自己的概念口径）1 个。' +
-  '同名概念两家的成分股并不完全一致，表里的来源列就是当前用的那家。' +
-  '  另有 1 个概念走了降级/近似（7709 当日无数据或东财近似名）：短剧游戏。';
-eq('#trendNote 完成文案（render_trend:1314-1323）',
+// 2026-12-02：这一页三档共用 ⇒ 句子换成 present.TrendNoteText 的新版（880xxx+881xxx、东财只对概念有效、「板块」口径）
+const WANT_TREND_NOTE = '口径：通达信板块指数 880xxx（概念/风格）+ 881xxx（行业）共 5 个（7709 在线K线 4 个：含当天那根、每根带板块涨/跌家数）；' +
+  '东财 BKxxxx（联网，只对概念档有效，是东财自己的概念口径）1 个。' +
+  '同名板块两家的成分股并不完全一致，表里的来源列就是当前用的那家。' +
+  '  另有 1 个板块走了降级/近似（7709 当日无数据或东财近似名）：短剧游戏。';
+eq('#trendNote 完成文案（present.TrendNoteText 逐字）',
   document.querySelector('#trendNote').textContent, WANT_TREND_NOTE);
-eq('无热度榜 → note 文案', (function () {
-  const keep = P.HOT.data.concept; P.HOT.data.concept = []; P.reloadTrend();
-  const t = document.querySelector('#trendNote').textContent; P.HOT.data.concept = keep; return t;
-})(), '概念日K：还没有热度榜数据（等一轮行情或切到复盘）');
+eq('trendNoteText() 副本与 #trendNote 同源', P.trendNoteText(P.TR.rows), WANT_TREND_NOTE);
+eq('三档热度榜都空 → note 文案（且不发 BlockTrend）', (function () {
+  const keep = { concept: P.HOT.data.concept, style: P.HOT.data.style, industry: P.HOT.data.industry };
+  const n = callsOf('BlockTrend').length;
+  P.HOT.data.concept = []; P.HOT.data.style = []; P.HOT.data.industry = [];
+  P.reloadTrend();
+  const t = document.querySelector('#trendNote').textContent;
+  P.HOT.data.concept = keep.concept; P.HOT.data.style = keep.style; P.HOT.data.industry = keep.industry;
+  return t + '|' + (callsOf('BlockTrend').length === n);
+})(), '板块日K：还没有热度榜数据（等一轮行情或切到复盘）|true');
 ok('默认选中第一行（选中驱动右图）', P.tblTrend.selected() && P.tblTrend.selected().name === '新能源车',
   'sel=' + (P.tblTrend.selected() && P.tblTrend.selected().name));
 ok('下图（#cvDay）走 blockKline：蜡烛用 #e05555/#2bb673',
   document.querySelector('#cvDay').ops.some(o => o.op === 'path' && (o.color === '#e05555' || o.color === '#2bb673')));
-ok('日K标题 = 「概念  通达信 880xxx（…）」',
+ok('日K标题 = 「板块名  通达信 880xxx（…）」',
   document.querySelector('#cvDay').ops.some(o => o.op === 'text' &&
     o.s === '新能源车  通达信 880951（7709 在线K线）'));
-ok('蜡烛底部读数含「量柱只看相对高低」',
+ok('右侧标题 = present.ChartTitleTrend「板块指数 880xxx 板块名」（指数码取 tr.code，不是不存在的 tr.index）',
+  document.querySelector('#chartTitle').textContent === '板块指数 880951 新能源车',
+  'chartTitle=' + document.querySelector('#chartTitle').textContent);
+ok('蜡烛底部读数含「量柱只看相对高低」（这一页三档共用：该概念→该板块）',
   document.querySelector('#cvDay').ops.some(o => o.op === 'text' &&
-    o.s.indexOf('今日该概念涨停 25 只 ｜ MA5 ') === 0 && o.s.includes('量柱只看相对高低')));
-P.tblTrend.select('短剧游戏', false);
+    o.s.indexOf('今日该板块涨停 25 只 ｜ MA5 ') === 0 && o.s.includes('量柱只看相对高低')));
+P.tblTrend.select('concept|短剧游戏', false);
 ok('note 非空 → 蜡烛底部读数带 ‖ 降级说明（draw_candles:1583）',
   document.querySelector('#cvDay').ops.some(o => o.op === 'text' &&
-    o.s.indexOf('今日该概念涨停 24 只') === 0 && o.s.includes('  ‖ 最近 2 根由 7709 分笔在线补出')));
-P.tblTrend.select('新能源车', false);
+    o.s.indexOf('今日该板块涨停 24 只') === 0 && o.s.includes('  ‖ 最近 2 根由 7709 分笔在线补出')));
+P.tblTrend.select('concept|新能源车', false);
+// 同名跨档不能互相顶掉：选 industry|聚氨酯 时，同名的概念那一行不该跟着被选中
+P.tblTrend.select('industry|聚氨酯', false);
+eq('选中 industry|聚氨酯 → selKey 就是它', P.tblTrend.selKey, 'industry|聚氨酯');
+eq('选中行的 name 仍是板块名（不是 kind|name）', P.tblTrend.selected().name, '聚氨酯');
+eq('DOM 里打勾的是第 4 行（industry），不是第 5 行（concept）',
+  P.tblTrend.tb.children.map((tr, i) => tr.classList.contains('sel') ? i : -1).filter(i => i >= 0).join(','), '3');
+P.tblTrend.select('concept|聚氨酯', false);
+eq('切选 concept|聚氨酯 → DOM 打勾挪到第 5 行',
+  P.tblTrend.tb.children.map((tr, i) => tr.classList.contains('sel') ? i : -1).filter(i => i >= 0).join(','), '4');
+P.tblTrend.select('concept|新能源车', false);
 
 /* ---- 60 秒闸门 + 热度榜变化才重取（_tick_refresh:1023-1030） ---- */
 P.trendTick();                                  // 第一次心跳：hotKey 从 null 变有值 → Python 也会重取一次
@@ -899,6 +1042,18 @@ P.HOT.data.concept = HOT_CONCEPT.slice(0, 3);
 P.trendTick();
 await settle();
 eq('热度榜变了 + 过闸门 → 重取一次', callsOf('BlockTrend').length, afterFirstTick + 1);
+// 指纹吃的是**三档合并**后的名单（hotKeyRows），不是只有概念榜：
+// 只动 industry 档的名次/只数也必须让闸门重取一轮，否则行业/风格榜换了走势页永远不重取。
+P.TR.hotCheckAt = 0;
+const beforeInd = callsOf('BlockTrend').length;
+P.HOT.data.industry = HOT_INDUSTRY.slice(0, 3);
+P.trendTick();
+await settle();
+eq('只换 industry 档的名次/只数 → 指纹变 → 触发一次 BlockTrend',
+  callsOf('BlockTrend').length, beforeInd + 1);
+eq('trendHotKey 的入参 = 三档依次拼接的名单（concept+style+industry）',
+  P.trendHotKey(P.hotKeyRows()),
+  [P.HOT.data.concept, P.HOT.data.style, P.HOT.data.industry].map(l => P.trendHotKey(l)).join(','));
 const beforeBtn = callsOf('BlockTrend').length;
 document.querySelector('#btnTrend').onclick();
 await settle();
@@ -938,10 +1093,19 @@ ok('板块分时的日期不自己猜「今天」：没 status.date 就传 0，�
   /var date = Number\(\(M\.status && M\.status\.date\) \|\| 0\);/.test(app) &&
   (app.match(/ymdToday\(\)/g) || []).length === 3,   // 只剩：个股分时、导出文件名、ymdToday 自身定义
   'ymdToday 出现 ' + (app.match(/ymdToday\(\)/g) || []).length + ' 次');
-ok('分时走 BlockMinute(name, date)',
-  callsOf('BlockMinute').length >= 1 && callsOf('BlockMinute')[0].args[0] === '新能源车' &&
-  callsOf('BlockMinute')[0].args[1] === 20261113,
+ok('分时走 BlockMinute(板块名, 日期, 档)：按行还原出 (name, kind)，不是把缓存键当 name 传',
+  callsOf('BlockMinute').length >= 1 &&
+  callsOf('BlockMinute')[0].args[0] === '新能源车' &&
+  callsOf('BlockMinute')[0].args[1] === 20261113 &&
+  callsOf('BlockMinute')[0].args[2] === 'concept',
   JSON.stringify(lastCall('BlockMinute') && lastCall('BlockMinute').args));
+ok('分时取数绝不把 kind|name 塞进后端当板块名（同名跨档也不串：档都按行取）',
+  (STUB.__args.minCalls || []).every(c => String(c.name).indexOf('|') < 0 && typeof c.kind === 'string' && c.kind !== ''),
+  JSON.stringify((STUB.__args.minCalls || []).slice(0, 3).map(c => c.name + '@' + c.kind)));
+ok('TR.mins 的缓存键是 kind|name（不是 name）——同名两行不会共用一份分时',
+  Object.keys(P.TR.mins).indexOf('concept|新能源车') >= 0 &&
+  Object.keys(P.TR.mins).indexOf('新能源车') < 0,
+  JSON.stringify(Object.keys(P.TR.mins)));
 await settle();
 let mops = document.querySelector('#cvMinute').ops;
 ok('板块分时标题含「分时（7709 0x0fb4）」',
@@ -958,54 +1122,91 @@ ok('分时昨收(0%) 轴 + 高/低标注',
 ok('分时量能柱用 #7a5a2a/#2f6b52',
   mops.some(o => o.op === 'fillRect' && (o.fill === '#7a5a2a' || o.fill === '#2f6b52')));
 // 取不到的板块 → 空态文案（上图）
-P.tblTrend.select('短剧游戏', false);
+P.tblTrend.select('concept|短剧游戏', false);
 await settle();
-ok('分时空态文案照 Python:1425（画在上图 #cvMinute）',
+ok('分时空态文案照 Python:1425（画在上图 #cvMinute；行业档指数码是 881xxx，一并写进去）',
   document.querySelector('#cvMinute').ops.some(o => o.op === 'text' &&
-    o.s === '这个板块的分时取不到（无 880xxx 代码 / 非交易日 / 站点不通）'));
+    o.s === '这个板块的分时取不到（无 880xxx/881xxx 代码 / 非交易日 / 站点不通）'));
 ok('同一时刻日K仍在下图（不再需要切「看=日K」）',
   document.querySelector('#cvDay').ops.some(o => o.op === 'text' &&
-    o.s.indexOf('今日该概念涨停') === 0),
+    o.s.indexOf('今日该板块涨停') === 0),
   JSON.stringify(document.querySelector('#cvDay').ops.filter(o => o.op === 'text').slice(-2)));
 // 叠加对比全部：两张图各自叠加（日K叠加在下图、分时叠加在上图）
 const ovCalls = callsOf('BlockTrend').length;
 const ov = document.querySelector('#trOverlay');
 ov.checked = true; ov.onchange();                                         // 勾选只重画
 let cops = document.querySelector('#cvDay').ops;
-ok('日K叠加标题照 Python:1638',
+ok('日K叠加标题（这一页三档共用：概念→板块，6 行都在）',
   cops.some(o => o.op === 'text' &&
-    o.s === '概念叠加对比（归一化到首日=0%，3 个概念，按区间涨幅排序）'),
+    o.s === '板块叠加对比（归一化到首日=0%，6 个板块，按区间涨幅排序）'),
   JSON.stringify(cops.filter(o => o.op === 'text').slice(-3)));
-ok('日K叠加图例「%s %+0.1f%%(%d只)」',
-  cops.some(o => o.op === 'text' && /^[^ ]+ [-+]\d+\.\d%\(\d+只\)$/.test(o.s)),
+ok('日K叠加图例「%s %+0.1f%%(%d只)」给的是板块名（不是 kind|name）',
+  cops.some(o => o.op === 'text' && /^[^ ]+ [-+]\d+\.\d%\(\d+只\)$/.test(o.s)) &&
+  cops.filter(o => o.op === 'text' && /\(\d+只\)$/.test(o.s)).every(o => o.s.indexOf('|') < 0),
   JSON.stringify(cops.filter(o => o.op === 'text' && o.s.includes('只)')).slice(0, 3)));
 eq('勾选叠加也不重取日K', callsOf('BlockTrend').length, ovCalls);
+ok('日K叠加：选中那条线加粗到 2.6（sel 传的是 key；这一行 wire 里没带 key → 现拼 kind|name 也能认上）',
+  cops.filter(o => o.op === 'path').some(o => o.w === 2.6),
+  JSON.stringify(cops.filter(o => o.op === 'path').map(o => o.w).slice(0, 8)));
 await settle(8);
 const mops2 = document.querySelector('#cvMinute').ops;
 ok('分时叠加标题照 Python:1565',
   mops2.some(o => o.op === 'text' &&
     /^板块分时叠加（相对各自昨收的涨幅%，\d+ 个板块，按收盘涨幅排序）$/.test(o.s)),
   JSON.stringify(mops2.filter(o => o.op === 'text').slice(-3)));
-ok('分时叠加图例「%s %+0.2f%%(%d只)」',
-  mops2.some(o => o.op === 'text' && /^[^ ]+ [-+]\d+\.\d\d%\(\d+只\)$/.test(o.s)),
+ok('分时叠加图例「%s %+0.2f%%(%d只)」给的是板块名（不是缓存键 kind|name）',
+  mops2.some(o => o.op === 'text' && /^[^ ]+ [-+]\d+\.\d\d%\(\d+只\)$/.test(o.s)) &&
+  mops2.filter(o => o.op === 'text' && /\(\d+只\)$/.test(o.s)).every(o => o.s.indexOf('|') < 0),
   JSON.stringify(mops2.filter(o => o.op === 'text' && o.s.includes('只)')).slice(0, 3)));
-ok('叠加按板块各自昨收归一 → 每个板块各调一次 BlockMinute',
-  callsOf('BlockMinute').length >= 3, 'calls=' + callsOf('BlockMinute').length);
+ok('叠加按板块各自昨收归一 → 每个板块各调一次 BlockMinute（六行 = 六次）',
+  callsOf('BlockMinute').length >= 6, 'calls=' + callsOf('BlockMinute').length);
+// 同名跨档：两行 聚氨酯 各自取自己的分时（档不一样，缓存也不一样）
+const indCalls = (STUB.__args.minCalls || []).filter(c => c.name === '聚氨酯');
+ok('同名跨档各取各的：聚氨酯 出现 concept 与 industry 两种档、key 也两条',
+  indCalls.some(c => c.kind === 'concept') && indCalls.some(c => c.kind === 'industry') &&
+  Object.keys(P.TR.mins).filter(k => /聚氨酯$/.test(k)).length === 2,
+  JSON.stringify({ calls: indCalls.map(c => c.name + '@' + c.kind), keys: Object.keys(P.TR.mins) }));
 
-/* ---- 双击联动：热度 → 走势并选中同名概念（jump_trend:1330） ---- */
+/* ---- 双击联动：热度 → 走势并选中**同一档的同一个板块**（jump_trend:1330） ---- */
 const conceptRadio = document.__RADIOS.hotKind[0];
-conceptRadio.checked = true; styleRadio.checked = false; conceptRadio.onchange();   // 切回概念榜
+conceptRadio.checked = true; styleRadio.checked = false; industryRadio.checked = false;
+conceptRadio.onchange();                                          // 切回概念榜
+P.HOT.data.concept = HOT_CONCEPT; P.HOT.data.industry = HOT_INDUSTRY;   // 闸门那两轮把榜裁短了，这里补回整榜
+P.renderHot();
 P.TR.rows = []; P.TR.mins = {}; P.tblTrend.setAll([]); P.tblTrend.selKey = null;
 P.selectTab('heat');
 const beforeJump = callsOf('BlockTrend').length;
-const rowOfName = P.tblHot.rows().findIndex(r => r.name === '短剧游戏');
-P.tblHot.tb.children[rowOfName].dblclick();
-eq('双击 → 切到概念100日走势页', document.__TABS.filter(b => b.classList.contains('on')).map(b => b.dataset.tab).join(','), 'trend');
+// 「聚氨酯」是概念档与行业档共用的名字：先按概念档跳，选中必须是 concept|聚氨酯
+const rowConceptPoly = P.tblHot.rows().findIndex(r => r.name === '聚氨酯');
+P.tblHot.tb.children[rowConceptPoly].dblclick();
+eq('双击 → 切到板块走势页（页签文字改了，data-tab 仍是 trend）', document.__TABS.filter(b => b.classList.contains('on')).map(b => b.dataset.tab).join(','), 'trend');
 eq('该页还没取数 → 先取数（jump_trend:1338）', callsOf('BlockTrend').length, beforeJump + 1);
 await settle();
-eq('双击 → 走势页选中同名概念', P.tblTrend.selected() && P.tblTrend.selected().name, '短剧游戏');
+eq('双击（概念档）→ 走势页按 concept|聚氨酯 选中', P.tblTrend.selKey, 'concept|聚氨酯');
+eq('选中行的 name 是板块名（不是 kind|name）', P.tblTrend.selected() && P.tblTrend.selected().name, '聚氨酯');
+// 同一个名字、换一档再跳：必须选到行业档那一行（只按 name 选就会停在概念档那行上）
+P.selectTab('heat');
+industryRadio.checked = true; conceptRadio.checked = false; industryRadio.onchange();   // 行业榜
+const rowIndPoly = P.tblHot.rows().findIndex(r => r.name === '聚氨酯');
+const beforeIndJump = callsOf('BlockTrend').length;
+P.tblHot.tb.children[rowIndPoly].dblclick();
+eq('行业档双击也能跳（三档都能跳）', document.__TABS.filter(b => b.classList.contains('on')).map(b => b.dataset.tab).join(','), 'trend');
+eq('走势页已有数据 → 这一跳不再取数', callsOf('BlockTrend').length, beforeIndJump);
+eq('双击（行业档）→ 走势页按 industry|聚氨酯 选中（不是同名那行概念）', P.tblTrend.selKey, 'industry|聚氨酯');
+ok('跳过去之后右图跟着这一行（标题里的指数码是 881xxx）',
+  document.querySelector('#chartTitle').textContent === '板块指数 881056 聚氨酯',
+  'chartTitle=' + document.querySelector('#chartTitle').textContent);
+// 短剧游戏那条老断言（只有概念榜里有它）照旧能跳
+P.selectTab('heat');
+conceptRadio.checked = true; industryRadio.checked = false; conceptRadio.onchange();
+const rowOfName = P.tblHot.rows().findIndex(r => r.name === '短剧游戏');
+P.tblHot.tb.children[rowOfName].dblclick();
+await settle();
+eq('双击 → 走势页选中同名板块（concept|短剧游戏）', P.tblTrend.selected() && P.tblTrend.selected().name, '短剧游戏');
+ok('热度页导出 CSV 的文件名带档名（heat_<日期>_<kind>.csv）',
+  /a\.download = \(M\.tab === 'heat' \? 'heat_' \+ HOT\.kind : \(M\.tab \|\| 'zt'\)\) \+ '_' \+ ymdToday\(\) \+ '\.csv';/.test(app));
 
-/* ---- 2026-11-28 按要求：右侧的股票分时/日K 只在「涨停列表」和「概念100日走势」两页显示 ---- */
+/* ---- 2026-11-28 按要求：右侧的股票分时/日K 只在「涨停列表」和「板块走势」两页显示 ---- */
 {
   const sideEl = document.querySelector('#side');
   const hidden = () => sideEl.classList.contains('hide');
@@ -1017,12 +1218,12 @@ eq('双击 → 走势页选中同名概念', P.tblTrend.selected() && P.tblTrend
   ok('情绪温度页：右侧隐藏', go('temp'));
   ok('事件流页：右侧隐藏', go('events'));
   ok('日志页：右侧隐藏', go('logs'));
-  ok('概念100日走势页：右侧显示（分时+日K 跟左侧选中的概念指数联动）', !go('trend'));
+  ok('板块走势页：右侧显示（分时+日K 跟左侧选中的板块指数联动）', !go('trend'));
   ok('涨停列表页：右侧显示（个股分时+日K）', !go('rows'));
   ok('CSS 里有 #side.hide{display:none}（旧的 .split 规则也一并删了）',
     css.includes('#side.hide{display:none}') && !css.includes('.split{') && !css.includes('.split>'));
   ok('phase 页不再顺手去取图表（右侧都隐藏了）', !/tab === 'phase' \|\| tab === 'rows'/.test(app));
-  ok('概念页不蹭个股的 ChartMinute/ChartDay（loadCharts 与 renderCharts 都会让路）',
+  ok('板块走势页不蹭个股的 ChartMinute/ChartDay（loadCharts 与 renderCharts 都会让路）',
     /function loadCharts\([\s\S]{0,200}M\.tab === 'trend'/.test(app) &&
     /function renderCharts\(\)[\s\S]{0,200}M\.tab === 'trend'/.test(app));
 }

@@ -27,7 +27,7 @@ $tabs = @(
   @{ file = 'tab-01-limit-up-list.png';   tab = '涨停列表';       extra = @('--select', '300454') },
   @{ file = 'tab-02-promotion-curve.png'; tab = '晋级率曲线';     extra = @() },
   @{ file = 'tab-03-block-heat.png';      tab = '板块热度';       extra = @() },
-  @{ file = 'tab-04-concept-trend.png';   tab = '概念100日走势';  extra = @() },
+  @{ file = 'tab-04-block-trend.png';     tab = '板块走势';       extra = @() },
   @{ file = 'tab-05-cycle-phase.png';     tab = '周期相位';       extra = @() },
   @{ file = 'tab-06-identity-signals.png'; tab = '辨识度·信号';   extra = @() },
   @{ file = 'tab-07-sentiment-temp.png';  tab = '情绪温度';       extra = @() },

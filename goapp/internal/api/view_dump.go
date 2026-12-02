@@ -102,13 +102,23 @@ func DumpView(target any, path string, cycDays, trendDays int, trendSrc string, 
 	}
 	out["curve_note"] = present.CurveNoteText(promo, curve)
 
-	var hotConcept []map[string]any
+	// 热度页三档：`hot_cells` 仍是概念档（这个键的口径不改，换 UI 前后可以直接 diff），
+	// 另两档各加一键，方便离线看行业/风格档的单元格长什么样。
+	var hotConcept, hotMerged []map[string]any
 	if h, ok := target.(hotBlocksAPI); ok {
-		hotConcept = h.HotBlocks("concept")
 		hg := present.NewGrid(present.HotColumns(), "name")
+		hotConcept = h.HotBlocks(KindConcept)
 		hg.SetAll(hotConcept)
 		out["hot_columns"] = hg.Cols
 		out["hot_cells"] = gridCells(hg, hotConcept)
+		hotMerged = append(hotMerged, hotConcept...)
+		for _, kind := range []string{KindStyle, KindIndustry} {
+			rows := h.HotBlocks(kind)
+			hg2 := present.NewGrid(present.HotColumns(), "name")
+			hg2.SetAll(rows)
+			out["hot_"+kind+"_cells"] = gridCells(hg2, rows)
+			hotMerged = append(hotMerged, rows...)
+		}
 	} else {
 		missing = append(missing, "App.HotBlocks")
 	}
@@ -121,12 +131,14 @@ func DumpView(target any, path string, cycDays, trendDays int, trendSrc string, 
 	}
 	if trend != nil {
 		tr := present.TrendRows(trend)
-		tg := present.NewGrid(present.TrendColumns(), "name")
+		tg := present.NewGrid(present.TrendColumns(), "key")
 		tg.SetAll(tr)
 		out["trend_columns"] = tg.Cols
 		out["trend_cells"] = gridCells(tg, tr)
 		out["trend_note"] = present.TrendNoteText(trend)
-		out["trend_hot_key"] = present.TrendHotKey(hotConcept) // 60 秒闸门比的就是这个指纹
+		// 60 秒闸门比的就是这个指纹：2026-12-02 起喂**三档合并**名单，
+		// 否则行业/风格榜变了走势页不会重取（而走势页的名单就是这三档）。
+		out["trend_hot_key"] = present.TrendHotKey(hotMerged)
 	}
 
 	if len(missing) > 0 {

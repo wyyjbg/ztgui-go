@@ -44,7 +44,9 @@ type EngineSource struct {
 	eventSeen int
 	round     uint64
 	cands     []engine.CodeMkt // 候选闸门后的盯盘清单（全市场扫描的产物）
-	candTS    time.Time
+	candTS    time.Time        // 上一次**扫成**的时刻（只有覆盖够才算，见 candSweepOK；0 = 当天还没有一份完整行情）
+	candTry   time.Time        // 上一次**尝试**扫的时刻（扫败也要记，免得每轮猛扫全市场）
+	candFails int              // 连续几拍没扫成（只用于日志与排障）
 	closed    bool
 	// 周期自动刷新：热度/阶段/温度/晋级四个页签全靠 cycle:snapshot。
 	// 以前只有前端点「重算周期」才算一次 → 打开界面这几页一直是空的。
@@ -87,7 +89,10 @@ type EngineSource struct {
 	//   dial     重建会话的工厂（默认 dialTDX：--host 只连那一个，否则 ConnectBest 选最快站）
 	//   bootFull 整 boot 的出口（默认 boot：重连+重选站+重读板块/日历/缓存/断点状态）
 	// 两个注入点是给用例的：不换成假工厂就没法离线钉住「抖一下只走轻连」「连不上 N 次才升级」。
-	dial       func() (*tdx.Client, error)
+	dial func() (*tdx.Client, error)
+	// healNow 「换一条会话」这一步的测试注入点（见 healSession）。真拨站会把 eng.Src 换掉，
+	// 离线用例里那个假源就没了，所以那条路要能被记账代替。
+	healNow    func() error
 	bootFull   func() error
 	lightTries int       // 轻连尝试次数（诊断/用例）
 	lightFails int       // **连续**轻连失败次数，到 lightFailsToFullBoot 就升级整 boot
@@ -171,6 +176,50 @@ func (s *EngineSource) candEveryNow() time.Duration {
 	return s.candEvery
 }
 
+// candSweepMinPct / candRetryGap —— 「这一拍全市场五档算不算扫成」与「没扫成时多久再试」。
+//
+// 现场（2026-12-02 15:48 与 15:53，新旧两个版本各跑一遍，行为一致）：盘后冷启动的第一拍
+// 撞上一条**已经死掉的会话**（`wsasend: An established connection…`），5,585 只**一只都没回**
+// （`候选扫描不完整（已取 0 只）` → `候选刷新：8 只（全市场 0 只…）`）。旧代码不管这一拍取到多少
+// 都把 `candTS` 写上当下 ⇒ `roundSettled` 立刻为真 ⇒ 盘后再不重扫 ⇒ 涨停表整晚只有 8 行。
+// 盘后启动本来一整天就只有这一拍机会，所以这条错法一旦撞上就是"当日数据基本没有"。
+//
+//   - 下限取 90%：代码表里常年取不到价的（退市/未挂牌/新上市）只有个位数，站点眨眼的
+//     那种"少数批次失败"仍算扫成（那本来就是 §1.3-1 要省白读的正常态）；0/5585 必须判不成。
+//   - 没扫成时重试间隔压到 60 秒：时段闸门把盘后的候选刷新拉到 10 分钟，那是给
+//     "今天已经扫成过一次"省的；今天还空着的时候等 10 分钟，就等于让用户看到
+//     "启动半小时只有几只涨停"。盘后轮次本身就是 1 分钟一轮，60 秒是能接受的最快重试。
+const (
+	candSweepMinPct = 90
+	candRetryGap    = 60 * time.Second
+)
+
+// candSweepOK 这一拍的全市场五档是否足以当"当日已扫过"（分母 = 送进扫描的代码表只数）。
+func candSweepOK(meta engine.TdxQuoteMeta, want int) bool {
+	if want <= 0 {
+		return false // 代码表都空：那不是"扫成"，那是还没装载好
+	}
+	return meta.Got*100 >= want*candSweepMinPct
+}
+
+// daySwept / daySweptAt 今天是否已经有一次扫成的候选全市场扫描。
+// `candTS` 现在**只在扫成时**写，所以这里等价于"当天取到过一份完整行情"。
+func (s *EngineSource) daySwept() bool { return s.daySweptAt(s.nowT()) }
+
+func (s *EngineSource) daySweptAt(now time.Time) bool {
+	return !s.candTS.IsZero() && s.candTS.Format("20060102") == now.Format("20060102")
+}
+
+// healSession 换一条 7709 会话（只能在扫描 goroutine 里调，理由见 reconnectLight 的注释）。
+// `healNow` 是测试注入点：离线用例里"换新会话"只能记个账，不能真去拨站
+// （真拨会把 eng.Src 换成一条真会话，那个假源就没了）。
+func (s *EngineSource) healSession() error {
+	if s.healNow != nil {
+		return s.healNow()
+	}
+	return s.reconnectLight()
+}
+
 // dayImmutableAt 「这一天」的数据是否已经定盘 —— 不是新立的规矩，是把现成那一条
 // （`engine/monitor.go` 的 poolImmutable、`engine/monitor.go` 的 minuteTTLSec 同一族）
 // 做成「钟点当参数传进来」的形状，用例才钉得住 15:04 与 15:06 这两侧。
@@ -194,8 +243,8 @@ func (s *EngineSource) roundSettled(date string, now time.Time) bool {
 	if s.datePinned && s.opts.Date != "" && s.opts.Date != now.Format("20060102") {
 		return false
 	}
-	if s.candTS.IsZero() || s.candTS.Format("20060102") != now.Format("20060102") {
-		return false // 当日还没扫过：先把这一天的行情取到手
+	if !s.daySweptAt(now) {
+		return false // 当日还没**扫成**过：先把这一天的行情取到手（扫败不算，见 candSweepOK）
 	}
 	if len(s.lastQuotes) == 0 {
 		return false // 上一轮一份价都没拿到：别把空表当定盘结果喂
@@ -401,8 +450,11 @@ func (s *EngineSource) boot() error {
 		}
 	}
 	// 名称表：**7709 证券列表(0x0450) 才是权威股票名**。tdxhy.cfg 的 name 对部分代码其实是
-	// 「行业名」（实测 600715→发行院线、600410→其他云服务），所以只能兜缺、不能当首选，
+	// 「行业名」（实测 600715→影视院线、600410→云服务；那是**二级**名，三级口径下是 发行院线/其他云服务），
+	// 所以只能兜缺、不能当首选，
 	// 否则涨停列表要么有代码没名字（0x0450 在后台补、比首轮晚），要么名字张冠李戴。
+	// 兜底人数实测（2026-12-02 盘后）：代码表 5,594 只里 **366 只**只能靠它 —— 这批本来就是"没名字"的，
+	// 换行业层级会连带把它们的兜底名换一层（有 0x0450 名字的 5,228 只不受影响）。
 	names := engine.NewNameMap()
 	nameGot := s.loadSecurityNamesCached(cli, names)
 	hyFallback := 0
@@ -804,6 +856,9 @@ func (s *EngineSource) loop(ctx context.Context) {
 			"obs_time": time.Now().Format("15:04:05"), "date": s.opts.Date,
 			// 只增键（API.md §2「status 的键只增不改」）：现场一眼看出这一轮吃的是不是定盘那份。
 			"settled": s.settledNow(),
+			// 当日有没有过一次"覆盖到位"的候选全市场扫描。false = 表里的行数是残缺的
+			// （多半是那一拍撞上半死的会话），下一轮会重试 —— `--once` 靠它决定要不要再等一轮。
+			"cand_ok": s.daySwept(),
 		})
 		s.maybeCycle()
 		s.maybeEM()
@@ -977,6 +1032,10 @@ func (s *EngineSource) doRound(mode string) error {
 	if ce := s.candEveryNow(); ce > 0 {
 		every = ce // 时段闸门（休市/盘前/午休/盘后拉开）
 	}
+	// 当天**一次都没扫成过** ⇒ 不按盘后那 10 分钟的节奏等（见 candRetryGap 的理由）。
+	if s.candTS.IsZero() && every > candRetryGap {
+		every = candRetryGap
+	}
 	// ①「当日已定盘」（扫尾清单 §1.3-1，最大一笔白读）：钟点过 15:05、目标日不是墙上今天、
 	// 或日历判死那一天 —— 而这一天当日**已经扫过一次** ⇒ 行情不可能再变：盘后五档是空盘口，
 	// 被 `engine/monitor.go:455` 的 `HasBook(q)==false` 冻掉，状态机走不动（实测 2026-12-01
@@ -988,7 +1047,13 @@ func (s *EngineSource) doRound(mode string) error {
 	if settledRound {
 		s.announceSettled(s.effectiveDate())
 	}
-	refresh := mode == "full" && !settledRound && (s.candTS.IsZero() || time.Since(s.candTS) > every)
+	// 到期判定吃「上一次尝试」而不是「上一次扫成」：扫败那一拍也得压住节奏（别每轮猛扫 5,585 只），
+	// 但当天没扫成时这个间隔已经被上面压到 candRetryGap。
+	lastTry := s.candTS
+	if s.candTry.After(lastTry) {
+		lastTry = s.candTry
+	}
+	refresh := mode == "full" && !settledRound && (lastTry.IsZero() || time.Since(lastTry) > every)
 	watch := make(map[string]*engine.Quote, 512)
 	// ②「同一拍两遍五档」（扫尾清单 §1.3-2）：候选扫描那一拍已经把**全市场**的价取到手（同一轮、
 	// 同一 qtime），这份 merge 之后的结果留到下面 watch 段复用 —— 只对**没覆盖到**的代码补取
@@ -1001,6 +1066,22 @@ func (s *EngineSource) doRound(mode string) error {
 		qs2raw, meta2 := eng.TdxQuotes(eng.AllCodes(), qtime)
 		if meta2.Err != "" {
 			s.logf("候选扫描不完整：%s（已取 %d 只）", meta2.Err, meta2.Got)
+		}
+		// **一只都没回**基本不是"今天没行情"，而是这条会话已经死了：现场（2026-12-02 盘后，
+		// 四次启动全一样）boot 之后主会话要闲置 4 分钟等启动预发布里的全市场池扫描，回来第一拍
+		// 就是 `wsasend: An established connection was aborted` ⇒ Got=0。
+		// 与其"这一轮放弃、下一轮再说"（盘后一轮 60 秒，而且新会话照样可能被掐），
+		// 不如立刻换一条重来一遍 —— 轻连本身 <1.5 秒（实测握手 1.18s）。
+		if meta2.Got == 0 {
+			if err := s.healSession(); err != nil {
+				s.logf("候选扫描 0 回包 ⇒ 换会话重试失败：%v（下一轮 ≤%s 再试；这一拍算不算扫成见下一行）", err, candRetryGap)
+			} else {
+				s.logf("候选扫描 0 回包 ⇒ 已换一条会话，重试一遍全市场（%d 只）", len(eng.AllCodes()))
+				qs2raw, meta2 = eng.TdxQuotes(eng.AllCodes(), qtime)
+				if meta2.Err != "" {
+					s.logf("候选扫描重试仍不完整：%s（已取 %d 只）", meta2.Err, meta2.Got)
+				}
+			}
 		}
 		if meta2.Dead && meta2.Got > 0 {
 			s.markNetSuspect() // 同上：会话半死，轮末轻连换一条
@@ -1070,7 +1151,22 @@ func (s *EngineSource) doRound(mode string) error {
 			}
 			s.cands = append(s.cands, engine.CodeMkt{Code: code, Mkt: mkt})
 		}
-		s.candTS = time.Now()
+		// 这一拍**算不算扫成**：见 candSweepOK。以前这里是无条件 `candTS = now`，
+		// 于是 2026-12-02 盘后那种「会话是死的、5,585 只一只都没回」的拍子也被记成"当日已扫过"
+		// ⇒ `roundSettled` 从此为真、盘后再不重扫 ⇒ 涨停表整晚停在 8 行（新旧版本实测一样，
+		// 不是本次板块三类化引起的，但这条必须修：收盘后启动正好只有这一拍机会）。
+		s.candTry = time.Now()
+		want := len(eng.AllCodes())
+		if candSweepOK(candMeta, want) {
+			s.candTS = time.Now()
+			s.candFails = 0
+		} else {
+			s.candFails++
+			s.logf("候选扫描这一拍没取全（站点回 %d/%d 只，err=%q）：**不把今天算成已扫过**，下一轮 ≤%s 重试"+
+				"（轮末会轻连换一条会话）；在那之前涨停表只有 %d 行——缺的是当日还没取到行情的股票，不是判定漏了"+
+				"（连续第 %d 次）",
+				candMeta.Got, want, candMeta.Err, candRetryGap, len(eng.State), s.candFails)
+		}
 		s.logf("候选刷新：%d 只（全市场 %d 只，min_chg=%.1f%%，进刷新前已跟踪 %d）",
 			len(s.cands), len(qs2), minChg, stateBefore)
 	}
@@ -1218,7 +1314,7 @@ func (s *EngineSource) doRound(mode string) error {
 		// 等于让界面显示一份假的"刚刚扫过"（2026-12-01 扫尾 §1.3-1 的收尾问答）。
 		s.cfg.Emit("pool:meta", meta)
 	}
-	// 三个页签（晋级率 / 板块热度 / 概念100日走势）的**每轮快照**：与 Python 的
+	// 三个页签（晋级率 / 板块热度三档 / 板块走势）的**每轮快照**：与 Python 的
 	// `Engine.publish()`（zt_gui.py:289-317 里 promo/curve/hot_c/hot_s 都是每轮算好再推）同构。
 	// 绑定只读这份快照，绝不与扫描循环并发改 Engine（Engine 非并发安全，见 panes_snapshot.go）。
 	s.runPanesSnapshots(eng)

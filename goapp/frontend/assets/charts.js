@@ -905,7 +905,7 @@
   }
 
   /* ==================================================================
-   * 5~6/8 这几节是「晋级率 / 板块热度→概念100日走势」三页专用的图，
+   * 5~6/8 这几节是「晋级率 / 板块热度→板块走势」三页专用的图，
    * 逐元素照搬 Python：draw_curve / draw_candles+paint_kline /
    * draw_trend_overlay / draw_minute / draw_minute_overlay。
    * 颜色、线宽、坐标边距、文案全部取 zt_gui.py 的字面值，不自创。
@@ -1127,10 +1127,13 @@
   }
 
   /* ------------------------------------------------------------------
-   * 6. 概念100日走势  blockKline(canvas, row, opt) / blockOverlay(canvas, trend, sel, opt)
-   *    blockKline      = zt_gui.py:1571 draw_candles + :320 paint_kline（单概念蜡烛）
+   * 6. 板块走势（原「概念100日走势」）blockKline(canvas, row, opt) / blockOverlay(canvas, trend, sel, opt)
+   *    blockKline      = zt_gui.py:1571 draw_candles + :320 paint_kline（单板块蜡烛）
    *    blockOverlay    = zt_gui.py:1587 draw_trend_overlay（首日归一多线）
-   *    row = BlockTrend()[i]：{name,cnt,label,src,via,code,how,range,live,note,bars,s}
+   *    row = BlockTrend()[i]：{key,kind,name,cnt,label,src,via,code,how,range,live,note,bars,s}
+   *    2026-12-02：这一页的行集合是概念/风格/行业三档各前 25 合并 ⇒ 名字会撞
+   *    （三级口径下聚氨酯/跨境电商/燃料电池 同名；二级下实测不同名），所以**行身份是 key=kind|name**；
+   *    sel 传的就是 key，图上给人看的文字仍然只用 name。
    * ------------------------------------------------------------------ */
   function blockKlineInner(canvas, row, opt) {
     opt = opt || {};
@@ -1150,9 +1153,10 @@
             { fill: PY.axis, font: FONT.t13, align: 'center' });
       return;
     }
-    /* 底部读数（draw_candles:1574-1584，一字不改） */
+    /* 底部读数（draw_candles:1574-1584，一字不改）
+     * 2026-12-02：这一页三档共用，「该概念」改「该板块」（present.MinuteConceptCopy 同一口径）。 */
     var fs = function (v2) { return isNum(num(v2, NaN)) ? pySigned(v2, 2) + '%' : '-'; };
-    var tail = '今日该概念涨停 ' + num(row.cnt, 0) + ' 只 ｜ MA5 ' +
+    var tail = '今日该板块涨停 ' + num(row.cnt, 0) + ' 只 ｜ MA5 ' +
       (num(s.ma5, 0) ? pyFix(s.ma5, 0) : '-') + ' MA20 ' + (num(s.ma20, 0) ? pyFix(s.ma20, 0) : '-') +
       ' ｜ 连涨 ' + num(s.up_run, 0) + ' 天 ｜ 距高点 ' + fs(s.from_hi) + ' ｜ 源 ' + (row.src || '-');
     if (s.up_today !== null && s.up_today !== undefined) {
@@ -1239,6 +1243,16 @@
     g.st.geom = { x0: x0, x1: x1, top: top, pb: pb, vh: vh, n: n };
   }
 
+  // trendSelHit：叠加图里「这条线是不是当前选中的那一行」。
+  // 2026-12-02 走势表主键换成 key=kind|name（三档合并后 name 会撞），所以 sel 传的是 key。
+  // 两种认法都留着：① 按身份（行里没带 key 就现拼，缺 kind 按概念档算）——app.js 走这条路；
+  // ② 按 name —— 老调用/自检里 sel 直接就是板块名。少一条都会把选中行的高亮认丢。
+  function trendSelHit(r, sel) {
+    if (!r || sel === null || sel === undefined) return false;
+    var s = String(sel);
+    return trendKeyOf(r) === s || String(r.name) === s;
+  }
+
   function blockOverlayInner(canvas, trend, selName, opt) {
     opt = opt || {};
     var g = fit(canvas, opt);
@@ -1287,7 +1301,7 @@
       var col = hsv2hex(hue, 0.62, 0.98);
       var pts = [];
       for (i2 = 0; i2 < series[i].arr.length; i2++) pts.push([X(i2), Y(series[i].arr[i2])]);
-      var wide = (series[i].r.name === selName) ? 2.6 : 1.3;
+      var wide = trendSelHit(series[i].r, selName) ? 2.6 : 1.3;
       gPath(g, pts, col, wide);
       var ly = top + 12 + i * 15;
       if (ly > bot - 6) continue;
@@ -1297,7 +1311,9 @@
             '%(' + num(series[i].r.cnt, 0) + '只)',
             { fill: PY.txt, font: FONT.t12, align: 'left', maxW: W - (x1 + 28) - 4 });
     }
-    gText(g, x0, 14, '概念叠加对比（归一化到首日=0%，' + series.length + ' 个概念，按区间涨幅排序）',
+    // 2026-12-02：这一页不再只有概念（概念/风格/行业三档各前 25 合并），
+    // 标题里的两处「概念」都换成「板块」；归一化口径本身一个字没动。
+    gText(g, x0, 14, '板块叠加对比（归一化到首日=0%，' + series.length + ' 个板块，按区间涨幅排序）',
           { fill: PY.fg, font: FONT.t13b, align: 'left', maxW: W - 20 });
     g.st.geom = { x0: x0, x1: x1, top: top, bot: bot, n: series.length };
   }
@@ -1470,7 +1486,9 @@
    * 8. 板块分时（7709）
    *    blockMinute(canvas, m, opt)                       = zt_gui.py:1422 draw_minute
    *    blockMinuteOverlay(canvas, mins, trend, sel, opt) = zt_gui.py:1513 draw_minute_overlay
-   *    m = BlockMinute(name, date)：{name,code,date,prev,prev_src,points:[[t,价,量]],s{…}}
+   *    m = BlockMinute(板块名, 日期, 档)：{name,code,date,prev,prev_src,points:[[t,价,量]],s{…}}
+   *    mins 的键与 sel 都是**行身份 kind|name**（2026-12-02：三档合并后 name 会撞），
+   *    给人看的图例文字仍然只有板块名（见 trendRowOf）。
    *    横轴 240 分钟栅格（午休不占位）、纵轴以昨收(0%) 居中，坐标照 :108 paint_minute_axes。
    * ------------------------------------------------------------------ */
   function minuteAxes(g, x0, x1, top, bot, labelY) {   // paint_minute_axes(:108-120)
@@ -1508,7 +1526,7 @@
     var pts = blockMinutePoints(m);
     if (!m || !pts.length) {                            // draw_minute:1423-1426 空态
       gText(g, Math.round(W / 2), Math.round(H / 2),
-            '这个板块的分时取不到（无 880xxx 代码 / 非交易日 / 站点不通）',
+            '这个板块的分时取不到（无 880xxx/881xxx 代码 / 非交易日 / 站点不通）',
             { fill: PY.axis, font: FONT.t13, align: 'center' });
       return;
     }
@@ -1595,6 +1613,30 @@
     g.st.geom = { x0: x0, x1: x1, top: top, pb: pb, vh: vh, n: n, mid: mid, half: half, ctr: ctr };
   }
 
+  // trendKeyOf：走势行的身份 = kind|name（与 app.js 的 trendRowKey、Go 的 api.TrendRowKey
+  // 同一口径；行里没带 key 就现拼，缺 kind 按概念档算）。
+  function trendKeyOf(r) {
+    if (r.key !== null && r.key !== undefined && String(r.key) !== '') return String(r.key);
+    var k = (r.kind !== null && r.kind !== undefined && String(r.kind) !== '') ? String(r.kind) : 'concept';
+    return k + '|' + (r.name === null || r.name === undefined ? '' : String(r.name));
+  }
+  // trendRowOf：按**缓存键**（kind|name）找回势表里的那一行。
+  // 先按身份配，配不上再按 name 配（老调用里 names 直接就是板块名）。
+  // 图例文字与「涨停只数」都从这一行取：既不能把 "concept|新能源车" 印给人看，
+  // 也不能按名字抓错档（聚氨酯 概念/行业 两行的涨停只数不一样）。
+  function trendRowOf(trend, key) {
+    var rows = trend || [], i;
+    for (i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (r && trendKeyOf(r) === String(key)) return r;
+    }
+    for (i = 0; i < rows.length; i++) {
+      var q = rows[i];
+      if (q && String(q.name) === String(key)) return q;
+    }
+    return null;
+  }
+
   function blockMinuteOverlayInner(canvas, mins, trend, selName, opt) {
     opt = opt || {};
     var g = fit(canvas, opt);
@@ -1612,7 +1654,14 @@
       var pts = blockMinutePoints(m), arr = [];
       for (i2 = 0; i2 < pts.length; i2++) arr.push((pts[i2].p / prev - 1.0) * 100.0);
       if (!arr.length) continue;
-      series.push({ nm: nm, m: m, labs: pts.map(function (q) { return q.t; }), arr: arr });
+      // nm 是**缓存键**（app.js 的 TR.mins 按 kind|name 缓存，2026-12-02）：
+      // 图例上给人看的是板块名，涨停只数也按这一行取。
+      var row = trendRowOf(trend, nm);
+      series.push({
+        nm: nm, lab: row ? String(row.name || nm) : String(nm),
+        cnt: row ? num(row.cnt, 0) : 0,
+        m: m, labs: pts.map(function (q) { return q.t; }), arr: arr
+      });
     }
     if (!series.length) {
       gText(g, Math.round(W / 2), Math.round(H / 2), '叠加需要昨收（7709 在线K线没给该板块昨收）',
@@ -1647,11 +1696,10 @@
       gPath(g, pl, col, series[i].nm === selName ? 2.4 : 1.2);
       var ly = top + 12 + i * 14;
       if (ly > bot - 6) continue;
-      var cnt = 0;
-      for (i2 = 0; i2 < (trend || []).length; i2++) if (trend[i2].name === series[i].nm) { cnt = num(trend[i2].cnt, 0); break; }
+      var cnt = series[i].cnt;
       gLine(g, x1 + 8, ly, x1 + 24, ly, col, 2);
       gText(g, x1 + 28, ly,
-            series[i].nm + ' ' + pySigned(series[i].arr[series[i].arr.length - 1], 2) + '%(' + cnt + '只)',
+            series[i].lab + ' ' + pySigned(series[i].arr[series[i].arr.length - 1], 2) + '%(' + cnt + '只)',
             { fill: PY.txt, font: FONT.t12, align: 'left', maxW: W - (x1 + 28) - 4 });
     }
     gText(g, x0, 14, '板块分时叠加（相对各自昨收的涨幅%，' + series.length + ' 个板块，按收盘涨幅排序）',
@@ -1858,7 +1906,7 @@
     kline: guard('kline', klineInner),
     curve: curveFn,                                     // 晋级率曲线（draw_curve：242 点、档位、右轴只数、峰值/图例）
     promo: curveFn,                                     // API.md §5 的旧名，现在就是上面这个形状（不是多日 r1/r2/r3）
-    blockKline: guard('blockKline', blockKlineInner),   // 概念日K 蜡烛（paint_kline）
+    blockKline: guard('blockKline', blockKlineInner),   // 板块日K 蜡烛（paint_kline）
     blockOverlay: guard('blockOverlay', blockOverlayInner),
     blockMinute: guard('blockMinute', blockMinuteInner),
     blockMinuteOverlay: guard('blockMinuteOverlay', blockMinuteOverlayInner),

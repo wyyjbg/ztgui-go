@@ -73,14 +73,24 @@ func TestCycleDayImmutableLine(t *testing.T) {
 
 // ③ 接线：定盘日一次取完之后，紧接着的定时刷新不该再去打（盘中同一时刻差就要打）。
 func TestEMRefreshSlowsAfterClose(t *testing.T) {
-	s, _, _ := cycleSrcForTest(t, time.Now().Format("20060102"))
+	// 假钟点的**日期**必须跟着 `Opts.Date` 走。2026-12-02 修：以前写死 `2026-12-01`，
+	// 而 `Opts.Date` 取的是真实今天 ⇒ `cycleDayImmutableAt` 一看「date ≠ 今天」直接判**定盘**，
+	// 盘中那一下就不打东财（calls=0≠1）—— 这条用例只在 12-01 当天录的时候是绿的，换个日子必红。
+	// 判据本身（①②那张表）钉的是 `cycleDayImmutableAt` 的分支，写死日期没问题；
+	// 这条钉的是接线，日期就得跟着走。
+	now := time.Now()
+	dayAt := func(h, m int) time.Time {
+		return time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, time.Local)
+	}
+	date := now.Format("20060102")
+	s, _, _ := cycleSrcForTest(t, date)
 	em := &countingEM{rows: []engine.EMQuote{{Code: "600001", Turnover: 3.2, Industry: "电力"}}}
 	s.eng.EM = em
-	s.eng.Opts.Date = time.Now().Format("20060102")
+	s.eng.Opts.Date = date
 
 	// 收盘后：上次成功是 2 分钟前 ⇒ 按老的 90 秒早该重取，现在不该。
 	// （时间戳用的是真实 `time.Now()`，`nowOverride` 只管"现在几点"这条判据。）
-	s.nowOverride = func() time.Time { return time.Date(2026, 12, 1, 16, 0, 0, 0, time.Local) }
+	s.nowOverride = func() time.Time { return dayAt(16, 0) }
 	s.emTS = time.Now().Add(-2 * time.Minute)
 	s.emGap = emEverySec * time.Second
 	s.maybeEM()
@@ -89,7 +99,7 @@ func TestEMRefreshSlowsAfterClose(t *testing.T) {
 	}
 
 	// 同一时刻差搬到盘中：必须照打（否则换手/市值这一列上午就是旧的）。
-	s.nowOverride = func() time.Time { return time.Date(2026, 12, 1, 10, 30, 0, 0, time.Local) }
+	s.nowOverride = func() time.Time { return dayAt(10, 30) }
 	s.emTS = time.Now().Add(-2 * time.Minute)
 	s.maybeEM()
 	if em.calls != 1 {
@@ -100,7 +110,7 @@ func TestEMRefreshSlowsAfterClose(t *testing.T) {
 	em.err, em.calls = nil, 0
 	s.emFails = 2
 	s.emGap = emBackoff(2)
-	s.nowOverride = func() time.Time { return time.Date(2026, 12, 1, 16, 0, 0, 0, time.Local) }
+	s.nowOverride = func() time.Time { return dayAt(16, 0) }
 	s.emTS = time.Now().Add(-400 * time.Second) // 退避(2)=360s 已过
 	s.maybeEM()
 	if em.calls != 1 {

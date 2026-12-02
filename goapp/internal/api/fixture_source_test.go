@@ -280,8 +280,20 @@ func TestFixtureSourceAppBindingsSafe(t *testing.T) {
 	}
 	_ = app.Promotion()  // 不支持就返回带 error 的结构，不能 panic
 	_ = app.PromoCurve() // 同上
-	_ = app.HotBlocks("concept")
+	// 三档热度榜都要点一遍：夹具取数器没接 TrendProvider，走的是「没有取数器 → 空表」那条路。
+	// 少点一档就钉不住「行业这一档不会 panic、也不会静默拿到概念榜」。
+	for _, kind := range hotKinds {
+		if got := app.HotBlocks(kind); got == nil || len(got) != 0 {
+			t.Errorf("HotBlocks(%q) 在夹具下应为空表（非 nil），得 %#v", kind, got)
+		}
+	}
+	if got := app.HotBlocks("nope"); got == nil || len(got) != 0 {
+		t.Errorf("HotBlocks(未知 kind) 应为空表（不是概念榜），得 %#v", got)
+	}
 	_ = app.BlockTrend(100, "auto", true)
+	if got := app.BlockMinute("新能源车", 20261113, KindIndustry); got != nil {
+		t.Errorf("夹具下 BlockMinute(行业) 应为 nil（取不到），得 %v", got)
+	}
 	if got := app.Rows(); len(got) != 2 {
 		t.Errorf("夹具的 Rows 应直通给绑定层，得 %d 行", len(got))
 	}

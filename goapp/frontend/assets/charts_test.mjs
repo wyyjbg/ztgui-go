@@ -360,13 +360,14 @@ t('blockKline：只有 1 根 → 「K线数据不足」（paint_kline:328）', (
   Z.blockKline(cv, { name: 'A', bars: [{ d: 20261103, o: 1, h: 2, l: 0.5, c: 1.5 }], s: {} });
   hasText(cv.ops, 'K线数据不足');
 });
-t('blockOverlay：bars<5 或首根 c=0 的概念被丢掉而不是除零', () => {
+t('blockOverlay：bars<5 或首根 c=0 的板块被丢掉而不是除零', () => {
   const cv = makeCanvas(900, 460);
   Z.blockOverlay(cv, [{ name: 'A', cnt: 1, bars: [{ d: 1, c: 0 }, { d: 2, c: null }, { d: 3, c: 12 }] },
                       { name: 'B', cnt: 2, bars: bars(4, 10) },
                       { name: 'C', cnt: 3, bars: bars(30, 100) }], 'C');
   finiteOps(cv.ops, 'blockOverlay-mix');
-  hasText(cv.ops, '1 个概念', '只该剩 C');
+  // 2026-12-02：叠加标题从「N 个概念」改成「N 个板块」（这一页三档共用），这里跟着改。
+  hasText(cv.ops, '1 个板块', '只该剩 C');
 });
 t('blockMinute：points 含 null / 缺昨收 → 走「缺昨收…」文案', () => {
   const cv = makeCanvas(800, 400);
@@ -499,13 +500,13 @@ t('ZTChart.heat / ZTChart.trend100 已不存在（不自创形态）', () => {
   eq(typeof Z.heat, 'undefined', 'heat 应该已删除');
   eq(typeof Z.trend100, 'undefined', 'trend100 应该已删除');
 });
-t('热度页由表格渲染（3 列 / 前 25 / 概念·风格切换 / 双击联动）——见 frontend_check.mjs [3]', () => {
+t('热度页由表格渲染（3 列 / 前 25 / 概念·风格·行业切换 / 双击联动）——见 frontend_check.mjs [3]', () => {
   ok(/HotBlocks/.test(SRC) === false, 'charts.js 不该碰 HotBlocks');
   ok(true, '表格断言在 tools_test/frontend_check.mjs 里');
 });
 
-/* ---------------- 8. 概念100日走势：单概念蜡烛 + 叠加 ---------------- */
-console.log('\n[8] 概念100日走势（draw_candles/paint_kline/draw_trend_overlay）');
+/* ---------------- 8. 板块走势（原「概念100日走势」）：单板块蜡烛 + 叠加 ---------------- */
+console.log('\n[8] 板块走势（draw_candles/paint_kline/draw_trend_overlay）');
 t('蜡烛：涨 #e05555 跌 #2bb673、MA5/20/60 三条、末根竖虚线 dash(3,3)', () => {
   const cv = makeCanvas(900, 460);
   Z.blockKline(cv, BLOCK_ROW);
@@ -541,7 +542,7 @@ t('蜡烛：三行文字 —— 标题 / 右上读数 / 底部 tail（draw_candl
   Z.blockKline(cv, BLOCK_ROW);
   hasText(cv.ops, '新能源车  通达信 880951（7709 在线K线）', '标题 = name + label');
   hasText(cv.ops, '收 ', '右上读数');
-  hasText(cv.ops, '今日该概念涨停 14 只 ｜ MA5 ', 'tail 开头');
+  hasText(cv.ops, '今日该板块涨停 14 只 ｜ MA5 ', 'tail 开头');   // 2026-12-02：这一页三档共用，「该概念」→「该板块」
   hasText(cv.ops, '板块内涨/跌 108/974（20日均宽度 10%）', 'tail 涨跌家数');
   hasText(cv.ops, '量柱只看相对高低（不同源的量单位不一致）', 'tail 口径');
   hasText(cv.ops, '高 ', '高点标注'); hasText(cv.ops, '低 ', '低点标注');
@@ -566,13 +567,13 @@ t('叠加：归一首日=0%、按末值降序、图例「%s %+0.1f%%(%d只)」�
   const lastPct = bs => (bs[bs.length - 1].c / bs[0].c - 1) * 100;
   const want = TREND2.slice().sort((x, y) => lastPct(y.bars) - lastPct(x.bars)).map(r => r.name).join('');
   Z.blockOverlay(cv, TREND2, 'C');
-  hasText(cv.ops, '概念叠加对比（归一化到首日=0%，3 个概念，按区间涨幅排序）', '标题');
+  hasText(cv.ops, '板块叠加对比（归一化到首日=0%，3 个板块，按区间涨幅排序）', '标题');
   const leg = texts(cv.ops).filter((o) => /^[ABC] [-+]\d+\.\d%\(\d+只\)$/.test(o.text));
   eq(leg.length, 3, '图例条数');
   eq(leg.map(s => s.text[0]).join(''), want, '图例按末值降序');
   const vals = leg.map(s => parseFloat(s.text.replace(/^[ABC] /, '')));
   ok(vals.every((v, i) => i === 0 || vals[i - 1] >= v), '图例数值未降序: ' + vals.join(','));
-  ok(segs(cv.ops).some((s) => s.lw === 2.6), '选中概念线宽 2.6');
+  ok(segs(cv.ops).some((s) => s.lw === 2.6), '选中板块线宽 2.6（rows 没有 key → 退回按 name 认）');
   ok(segs(cv.ops).filter((s) => s.lw === 1.3).length > 0, '其余线宽 1.3');
   const yl = texts(cv.ops).filter((o) => /^[+-]\d+%$/.test(o.text));
   eq(yl.length, 5, '左轴 %+.0f%% 刻度数');

@@ -268,7 +268,7 @@ func TestChartSplitDrags(t *testing.T) {
 	}
 }
 
-// TestSplitOnlyOnChartPages 只有涨停列表/概念100日走势两页有那条竖线；
+// TestSplitOnlyOnChartPages 只有涨停列表/板块走势两页有那条竖线；
 // 其余页签是整幅表，多一条线就把界面切成两半了（旧口 `#side.hide`：style.css:75 一侧的口径）。
 func TestSplitOnlyOnChartPages(t *testing.T) {
 	for _, label := range []string{tabPromo, tabHot, tabIdent, tabTemp, tabEvents, tabLog, tabPhase} {

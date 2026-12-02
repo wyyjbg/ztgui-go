@@ -58,7 +58,10 @@ func putCache(t *testing.T, path, body string, age time.Duration) {
 	}
 }
 
-const cacheWithMkt = `{"sig":"v4:whatever","src":"7709 在线","fetched_at":"2026-12-01 09:00:00",` +
+// cacheWithMkt 一份**当前版本**的解析缓存。sig 前缀必须就是 `blocks.CacheVer`：
+// v5 起 `LoadStaleCache` 把旧前缀（v3 的 mtime 宇宙、v4 缺 hy_index）一律拒收，
+// 写死旧版本号会让下面三条「缓存新鲜就不碰网络」的用例假红。
+var cacheWithMkt = `{"sig":"` + blocks.CacheVer + `:whatever","src":"7709 在线","fetched_at":"2026-12-01 09:00:00",` +
 	`"data":{"mkt":{"600011":1,"000011":0}}}`
 
 // 1. 缓存新鲜：一次网络都不许多碰。

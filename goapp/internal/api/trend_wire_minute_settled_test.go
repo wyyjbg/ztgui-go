@@ -119,7 +119,7 @@ func TestBlockMinuteSettledAfterCloseStopsFetching(t *testing.T) {
 	}
 	sp := minuteSpec(cli)
 
-	got := buildBlockMinute("甲概念", 0, sp) // 进走势页那一下
+	got := buildBlockMinute("甲概念", 0, "", sp) // 进走势页那一下
 	if got == nil {
 		t.Fatalf("收盘后第一次分时取不到")
 	}
@@ -139,7 +139,7 @@ func TestBlockMinuteSettledAfterCloseStopsFetching(t *testing.T) {
 	// 界面上每 30 秒一刷：memo 到期 ⇒ 已定盘就该 0 请求
 	for i := 0; i < 10; i++ {
 		ageMinuteMemo(60 * time.Second)
-		if buildBlockMinute("甲概念", 0, sp) == nil {
+		if buildBlockMinute("甲概念", 0, "", sp) == nil {
 			t.Fatalf("收盘后第 %d 刷取不到", i+2)
 		}
 	}
@@ -148,7 +148,7 @@ func TestBlockMinuteSettledAfterCloseStopsFetching(t *testing.T) {
 	}
 
 	// 切票到另一个概念：它自己那一个请求（该发）
-	if buildBlockMinute("乙概念", 0, sp) == nil {
+	if buildBlockMinute("乙概念", 0, "", sp) == nil {
 		t.Fatalf("乙概念分时取不到")
 	}
 	if cli.minCalls != 2 {
@@ -156,7 +156,7 @@ func TestBlockMinuteSettledAfterCloseStopsFetching(t *testing.T) {
 	}
 	// 切回来：0 个
 	ageMinuteMemo(60 * time.Second)
-	if buildBlockMinute("甲概念", 0, sp) == nil {
+	if buildBlockMinute("甲概念", 0, "", sp) == nil {
 		t.Fatalf("切回甲概念取不到")
 	}
 	if cli.minCalls != 2 {
@@ -187,7 +187,7 @@ func TestBlockMinuteIntradayStillFetches(t *testing.T) {
 			{Time: "10:29", Price: 1300, Vol: 2}}},
 	}
 	sp := minuteSpec(cli)
-	if buildBlockMinute("甲概念", 0, sp) == nil {
+	if buildBlockMinute("甲概念", 0, "", sp) == nil {
 		t.Fatalf("盘中第一次分时取不到")
 	}
 	if cli.minCalls != 1 {
@@ -196,7 +196,7 @@ func TestBlockMinuteIntradayStillFetches(t *testing.T) {
 	// 30 秒窗过了必须重取（盘中每分钟都在变）
 	for i := 0; i < 3; i++ {
 		ageMinuteMemo(60 * time.Second)
-		if buildBlockMinute("甲概念", 0, sp) == nil {
+		if buildBlockMinute("甲概念", 0, "", sp) == nil {
 			t.Fatalf("盘中第 %d 刷取不到", i+2)
 		}
 	}
@@ -209,11 +209,11 @@ func TestBlockMinuteIntradayStillFetches(t *testing.T) {
 	cli2 := &minuteSpyClient{ // 复用同一份夹具：只换个客户端数请求
 		bars: cli.bars, mins: cli.mins}
 	sp2 := minuteSpec(cli2)
-	if buildBlockMinute("甲概念", 0, sp2) == nil {
+	if buildBlockMinute("甲概念", 0, "", sp2) == nil {
 		t.Fatalf("15:04 第一次取不到")
 	}
 	ageMinuteMemo(60 * time.Second)
-	if buildBlockMinute("甲概念", 0, sp2) == nil {
+	if buildBlockMinute("甲概念", 0, "", sp2) == nil {
 		t.Fatalf("15:04 第二次取不到")
 	}
 	if cli2.minCalls != 2 {
@@ -240,7 +240,7 @@ func TestBlockMinuteReviewDateNoRefetch(t *testing.T) {
 			{Time: "15:00", Price: 1300, Vol: 2}}},
 	}
 	sp := minuteSpec(cli)
-	got := buildBlockMinute("甲概念", prevInt, sp)
+	got := buildBlockMinute("甲概念", prevInt, "", sp)
 	if got == nil {
 		t.Fatalf("复盘日分时取不到")
 	}
@@ -259,7 +259,7 @@ func TestBlockMinuteReviewDateNoRefetch(t *testing.T) {
 	// 历史日 = 永久档：memo 过期也不重取
 	for i := 0; i < 5; i++ {
 		ageMinuteMemo(90 * time.Second)
-		if buildBlockMinute("甲概念", prevInt, sp) == nil {
+		if buildBlockMinute("甲概念", prevInt, "", sp) == nil {
 			t.Fatalf("复盘日第 %d 次取不到", i+2)
 		}
 	}

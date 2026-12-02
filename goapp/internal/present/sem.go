@@ -34,6 +34,24 @@ func openedBefore(r Row) bool {
 	return fs != "" && fs != "-"
 }
 
+// KindLabel 板块口径码 -> 中文。码表与 api.KindConcept/Style/Industry 一致
+// （present 不依赖 api，所以两边各自写死，改一边忘了另一边会被
+// TestKindLabelMatchesAPI / 前端自检抓住）。
+// 未知码原样显示（至少说实话），空给 "-"。
+func KindLabel(code string) string {
+	switch code {
+	case "concept":
+		return "概念"
+	case "style":
+		return "风格"
+	case "industry":
+		return "行业"
+	case "":
+		return "-"
+	}
+	return code
+}
+
 // StatusLabel 状态列的中文文案。status 字段本身只有 sealed/touch/fall（与 Python 一致），
 // **这里改的只是显示文案**：
 //

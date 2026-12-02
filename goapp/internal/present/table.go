@@ -380,6 +380,10 @@ func (g *Grid) Cell(c Col, r Row) Cell {
 		}
 	case "phase":
 		cell.Mark, cell.Text = Str(v), Str(v)
+	case "kind":
+		// 走势表的「类型」列（2026-12-02 三类板块合并）：wire 层给的是口径码
+		// （concept/style/industry，界面拿它决定去查哪张表找指数码），这里只负责显示成人话。
+		cell.Text = KindLabel(Str(v))
 	case "wan":
 		cell.Text = Wan(v)
 	case "f2":
