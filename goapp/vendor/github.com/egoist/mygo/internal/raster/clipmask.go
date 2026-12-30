@@ -22,6 +22,15 @@ func ClipMask(dst *scene.Image, clips []scene.ClipShape, area image.Rectangle) *
 	} else if dst.W != w || dst.H != h {
 		dst.Resize(w, h)
 	}
+	if !linearClipMask(dst, clips, area) {
+		rasterClipMask(dst, clips, area)
+	}
+	dst.Changed()
+	return dst
+}
+
+func rasterClipMask(dst *scene.Image, clips []scene.ClipShape, area image.Rectangle) {
+	w, h := area.Dx(), area.Dy()
 	m := &clipMasker{dst: dst, area: area, clips: make([]maskClip, len(clips))}
 	for i := range clips {
 		c := &clips[i]
@@ -54,8 +63,6 @@ func ClipMask(dst *scene.Image, clips []scene.ClipShape, area image.Rectangle) *
 		t.do = m.row
 		t.run(workers, h)
 	}
-	dst.Changed()
-	return dst
 }
 
 type clipMasker struct {
@@ -166,6 +173,18 @@ func newClipMasking(c *scene.ClipShape) clipMasking {
 		m.img, m.src, m.dst = c.Mask, c.MaskSrc, c.Rect
 	}
 	return m
+}
+
+// opaqueRow tells whether a vertical gradient lets the whole row
+// through. A scroll view faded at its edges usually has hundreds of
+// such rows, for which clipSolid can keep the rectangular spans.
+func (m *clipMasking) opaqueRow(y int) bool {
+	p := &m.paint
+	switch p.paint {
+	case scene.PaintLinear, scene.PaintOklab, scene.PaintLinearStops, scene.PaintLinearStopsOklab:
+		return m.img == nil && p.g[0] == p.g[2] && p.at(0, float32(y)+.5)[3] == 1
+	}
+	return false
 }
 
 // at returns how much the gradient and the image let through at (x, y),

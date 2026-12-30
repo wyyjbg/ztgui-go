@@ -11,14 +11,17 @@ import (
 	"image/png"
 	"log"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/internal/accelerator"
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/surface"
 	"github.com/egoist/mygo/transfer"
 )
 
@@ -43,22 +46,85 @@ func (ShellModule) OpenPath(path string) error {
 	return onMainValue(func() error { return backend().Shell().OpenPath(path) })
 }
 
-// ShowItemInFolder reveals a file in the file manager.
+// Desktop backends keep the file manager out of Shell so an app that
+// never reveals an item links none of it. The fake desktop, phones and
+// browsers implement it on the shell itself.
+func fileManager() platform.FileManager {
+	if m, ok := backend().Shell().(platform.FileManager); ok {
+		return m
+	}
+	return systemFileManager()
+}
+
+// ShowItemInFolder asks the file manager to select a file or directory.
+// Use [ShellModule.RevealItem] to learn of errors.
 func (ShellModule) ShowItemInFolder(path string) {
 	needsApp("Shell.ShowItemInFolder")
-	onMain(func() { backend().Shell().ShowItemInFolder(path) })
+	if _, err := itemPath("show", path); err != nil {
+		return
+	}
+	onMain(func() { fileManager().ShowItemInFolder(path) })
+}
+
+// itemPath returns the absolute path of the item to op. An empty path names
+// none, though filepath.Abs makes the working directory of it, and a C
+// string ends at a NUL, where the path would name another item.
+func itemPath(op, path string) (string, error) {
+	if path == "" || strings.IndexByte(path, 0) >= 0 {
+		return "", &os.PathError{Op: op, Path: path, Err: os.ErrInvalid}
+	}
+	return filepath.Abs(path)
+}
+
+// RevealItem asks the file manager to select the file or directory at path
+// in its parent folder. A relative path is relative to the working directory.
+// On Linux, if the file manager does not support selection, it opens the
+// parent folder instead. Phones and browsers return [errors.ErrUnsupported].
+//
+// A nil error means the system accepted the request. The file manager may
+// still be opening its window when RevealItem returns.
+func (ShellModule) RevealItem(path string) error {
+	needsApp("Shell.RevealItem")
+	abs, err := itemPath("reveal", path)
+	if err != nil {
+		return err
+	}
+	return nativeCall(func(done func(nativeResult)) {
+		finish := func(err error) { done(nativeResult{err: err}) }
+		m := fileManager()
+		if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+			m.RevealItem(abs, finish)
+			return
+		}
+		// A file manager can accept a request for a missing item. Check
+		// the item itself, even when it is a symlink. A network share
+		// can be slow, so keep the lookup off the main thread.
+		go func() {
+			_, err := os.Lstat(abs)
+			postMain(func() {
+				if nativeCalls.stopped {
+					return // quitting already answered the call
+				}
+				if err != nil {
+					finish(err)
+					return
+				}
+				m.RevealItem(abs, finish)
+			})
+		}()
+	}).err
 }
 
 // TrashItem moves a file or directory to the trash, the recycle bin on
-// Windows. A relative path is relative to the working directory. It fails,
-// and leaves the item where it is, when the item cannot go to the trash
-// and would be deleted permanently instead: on Windows one too big for the
-// recycle bin, or on a drive without one, as network shares are.
-// In the rare case Windows deletes it for good all the same, TrashItem
-// fails and says it was deleted.
+// Windows. A relative path is relative to the working directory, and an
+// empty one is an error. It fails, and leaves the item where it is, when
+// the item cannot go to the trash and would be deleted permanently instead:
+// on Windows one too big for the recycle bin, or on a drive without one, as
+// network shares are. In the rare case Windows deletes it for good all the
+// same, TrashItem fails and says it was deleted.
 func (ShellModule) TrashItem(path string) error {
 	needsApp("Shell.TrashItem")
-	abs, err := filepath.Abs(path)
+	abs, err := itemPath("trash", path)
 	if err != nil {
 		return err
 	}
@@ -67,20 +133,20 @@ func (ShellModule) TrashItem(path string) error {
 
 // TrashItemResult moves a file or directory to the trash and returns the
 // path where it landed inside the trash directory, so an app can put it
-// back exactly. A relative path is relative to the working directory.
+// back exactly. A relative path is relative to the working directory, and
+// an empty one is an error.
 //
-// It is supported on macOS only. On Windows, Linux and in browsers it
-// returns ("", ErrUnsupported): Windows's IFileOperation and Linux's
-// g_file_trash do not report the resulting path. Use TrashItem there, and
-// record the original path yourself before trashing, as Finder's "Put
-// Back" does on macOS.
+// It is supported on macOS, Windows and Linux; in browsers it returns
+// ("", ErrUnsupported).
 //
-// On macOS the returned path is where the system left the item, which may
-// not be the same name as the input: Finder renames an item that collides
-// with one already in the trash ("foo.txt" -> "foo 2.txt").
+// The returned path is where the system left the item, which may not be
+// the same name as the input: the trash renames an item that collides
+// with one already there (Finder: "foo.txt" -> "foo 2.txt"; Windows: a
+// $R file of the recycle bin; Linux: the name GIO picked in the trash's
+// files directory).
 func (ShellModule) TrashItemResult(path string) (string, error) {
 	needsApp("Shell.TrashItemResult")
-	abs, err := filepath.Abs(path)
+	abs, err := itemPath("trash", path)
 	if err != nil {
 		return "", err
 	}
@@ -99,7 +165,7 @@ func (ShellModule) TrashItemResult(path string) (string, error) {
 // It is supported on macOS only; all other platforms return ErrUnsupported.
 func (ShellModule) PreviewItem(path string) error {
 	needsApp("Shell.PreviewItem")
-	abs, err := filepath.Abs(path)
+	abs, err := itemPath("preview", path)
 	if err != nil {
 		return err
 	}
@@ -192,13 +258,98 @@ func (ShellModule) InstalledApps() ([]InstalledApp, error) {
 }
 
 // LaunchApp starts an application of InstalledApps, or brings it to the
-// front if it runs.
+// front if it runs. See LaunchAppWithOptions to pass arguments.
 func (ShellModule) LaunchApp(app InstalledApp) error {
 	needsApp("Shell.LaunchApp")
 	if app.Path == "" {
 		return errors.New("mygo: Shell.LaunchApp: the app has no path")
 	}
 	return onMainValue(func() error { return backend().Shell().OpenApplication(app.Path) })
+}
+
+// LaunchOptions configures a new process started by Shell.
+type LaunchOptions struct {
+	// Args are the arguments after the executable name, passed without
+	// shell expansion. Each entry is one argument, even an empty string.
+	Args []string
+	// Env is the environment as KEY=value pairs. The last value of a key
+	// wins. A nil slice inherits the current environment. An empty slice
+	// inherits nothing. As in os/exec, Windows adds SYSTEMROOT if missing.
+	Env []string
+	// Dir is the working directory. The default is the current directory.
+	// With a nil Env, setting Dir also updates PWD on macOS and Linux.
+	Dir string
+}
+
+// LaunchAppWithOptions calls [ShellModule.LaunchApp] when Args and Dir
+// are empty and Env is nil. Otherwise it starts a new process with
+// [ShellModule.LaunchExecutable] so the options take effect.
+// For a Linux desktop entry or a Windows Start menu item or shortcut,
+// passing options returns an error matching [errors.ErrUnsupported].
+// Use the executable's path instead.
+func (s ShellModule) LaunchAppWithOptions(app InstalledApp, options LaunchOptions) error {
+	needsApp("Shell.LaunchAppWithOptions")
+	if len(options.Args) == 0 && options.Env == nil && options.Dir == "" {
+		if !validLaunchString(app.Path) {
+			return errors.New("mygo: Shell.LaunchAppWithOptions: invalid application path")
+		}
+		return s.LaunchApp(app)
+	}
+	return s.LaunchExecutable(app.Path, options)
+}
+
+// LaunchExecutable starts a new process even with zero options. It returns
+// as soon as the process starts, without waiting for it to exit. The app
+// may itself hand off to another instance and quit.
+//
+// The path names an executable (.exe on Windows) or a .app bundle on
+// macOS, which LaunchServices starts as a new instance: the call returns
+// once the app has checked in, without holding the main thread, and Env
+// adds to its environment. Relative paths are resolved
+// from the caller's working directory, without searching PATH.
+// Browsers and phones return an error matching [errors.ErrUnsupported].
+func (ShellModule) LaunchExecutable(path string, options LaunchOptions) error {
+	needsApp("Shell.LaunchExecutable")
+	if path == "" || !validLaunchString(path) || !validLaunchString(options.Dir) {
+		return errors.New("mygo: Shell.LaunchExecutable: invalid path or working directory")
+	}
+	for i, arg := range options.Args {
+		if !validLaunchString(arg) {
+			return fmt.Errorf("mygo: Shell.LaunchExecutable: invalid Args[%d]", i)
+		}
+	}
+	for i, entry := range options.Env {
+		key := entry
+		if runtime.GOOS == "windows" {
+			// os.Environ can include drive directories such as =C:=C:\work.
+			key = strings.TrimPrefix(key, "=")
+		}
+		if strings.IndexByte(key, '=') <= 0 || !validLaunchString(entry) {
+			return fmt.Errorf("mygo: Shell.LaunchExecutable: invalid Env[%d], want KEY=value", i)
+		}
+	}
+	// Start on the main thread, but wait for the answer off it: macOS
+	// answers for a bundle once the app has checked in.
+	ch := make(chan error, 1)
+	start := func() {
+		if launcher, ok := backend().Shell().(platform.ProcessLauncher); ok {
+			ch <- launcher.LaunchExecutable(path, platform.LaunchOptions(options))
+			return
+		}
+		launchExecutable(path, platform.LaunchOptions(options), func(err error) { deliver(ch, err) })
+	}
+	if isMainThread() {
+		start()
+	} else if !postMain(start) {
+		return errLoopStopped
+	}
+	return await(ch)
+}
+
+// Windows converts the command line and environment to UTF-16. Refuse
+// strings it would change in the conversion.
+func validLaunchString(s string) bool {
+	return strings.IndexByte(s, 0) < 0 && (runtime.GOOS != "windows" || utf8.ValidString(s))
 }
 
 // DefaultApp returns the application the system would use to open url, the
@@ -230,6 +381,8 @@ type ClipboardModule struct{}
 var Clipboard ClipboardModule
 
 // ReadText returns the plain text on the clipboard.
+// On Windows it converts CRLF line endings to LF. Read(transfer.Text)
+// preserves the original bytes of a registered text/plain representation.
 func (ClipboardModule) ReadText() string {
 	needsApp("Clipboard.ReadText")
 	return clipboardNativeValue(func() string { return backend().Clipboard().ReadText() })
@@ -406,7 +559,7 @@ type ThemePreferences struct {
 	// straight alpha, or the zero color (A 0) where the desktop has none,
 	// as Linux desktops whose settings portal has no accent-color and
 	// browsers. Package ui's default theme already follows it; elsewhere
-	// ui.RGB(Accent.R, Accent.G, Accent.B) makes it a ui.Color.
+	// style.RGB(Accent.R, Accent.G, Accent.B) makes it a style.Color.
 	Accent color.NRGBA
 	// ReduceMotion reports that the desktop asks for less motion: macOS's
 	// Reduce Motion, Windows's animation effects and GNOME's animations
@@ -589,11 +742,11 @@ func (t *ThemeModule) apply() {
 }
 
 // SetGTKCSS styles the widgets GTK draws for the app on Linux with css, a
-// GTK 3 style sheet: the decorations GTK draws around windows, the title
-// buttons of hidden title bars (TitleBarStyle), menus and dialogs, for a
-// frame that matches the rest of the desktop, as GTK 4's flat header bars
-// and round title buttons. Pages and native UI, which MyGo draws, never
-// see it. GTK takes the sheet at the user's priority
+// GTK 4 style sheet: the decorations GTK draws around windows, the title
+// buttons of hidden title bars (TitleBarStyle, windowcontrols buttons),
+// menus and dialogs, for a frame that matches the rest of the desktop, as
+// flat header bars and round title buttons. Pages and native UI, which
+// MyGo draws, never see it. GTK takes the sheet at the user's priority
 // (GTK_STYLE_PROVIDER_PRIORITY_USER), above the theme's rules and MyGo's
 // own. A later call replaces the sheet, and "" removes it. A sheet that
 // does not parse returns GTK's error, and the sheet set before stays. On
@@ -651,9 +804,11 @@ func (b WindowButtons) Empty() bool { return len(b.Start) == 0 && len(b.End) == 
 // On macOS they are close, minimize and maximize at the start; on Windows
 // minimize, maximize and close at the end. On Linux the desktop's button
 // layout (gtk-decoration-layout) decides, as it does for the buttons of a
-// hidden title bar (TitleBarStyle): none under a Wayland compositor that
-// decorates windows itself, as tiling ones such as Hyprland and Sway,
-// which draw no buttons, and none where the user emptied the layout, as
+// hidden title bar (TitleBarStyle): none under a tiling Wayland compositor
+// that decorates windows itself, as Hyprland and Sway, which draw no
+// buttons (a stacking one that prefers server-side decorations, as xfwl4,
+// has them once a window has shown, from GTK 4.20), and none where the
+// user emptied the layout, as
 // users of tiling window managers on X11 do. OnUpdated tells when it
 // changes. It is safe from any goroutine; like the other calls that need
 // the running app, it panics on the main goroutine before App.Run.
@@ -697,10 +852,18 @@ type GlobalShortcutModule struct {
 	keyByID map[int]string
 	onKeys  map[int]func(string)
 	keys    map[int]string // what onKeys last heard
+	names   map[int]string // GlobalShortcutOptions.ID
 }
 
 // GlobalShortcutOptions describes a shortcut to GlobalShortcut.RegisterWith.
 type GlobalShortcutOptions struct {
+	// ID names the shortcut to desktops that bind shortcuts for apps (the
+	// GlobalShortcuts portal on Wayland), which keep the keys a user gave
+	// it by it, and which a user's configuration names it by, as
+	// Hyprland's global, "<app>:<ID>". The accelerator when empty: give
+	// one that says what the shortcut does ("toggle-window") and stays the
+	// same as the app changes its keys. IDs of the app's shortcuts differ.
+	ID string
 	// Description says what the shortcut does, such as "Stop all". Desktops
 	// that bind shortcuts for apps, as on Wayland, show it where they ask
 	// the user to confirm the shortcut and in their settings; empty, they
@@ -756,16 +919,32 @@ func (g *GlobalShortcutModule) RegisterWith(acc string, opts GlobalShortcutOptio
 		g.mu.Unlock()
 		return errors.New("mygo: shortcut " + key + " is already registered")
 	}
+	if opts.ID != "" {
+		for _, name := range g.names {
+			if name == opts.ID {
+				g.mu.Unlock()
+				return errors.New("mygo: another shortcut has the ID " + opts.ID)
+			}
+		}
+	}
 	g.next++
 	id := g.next
 	g.byKey[key] = id
+	if opts.ID != "" {
+		if g.names == nil {
+			g.names = map[int]string{}
+		}
+		g.names[id] = opts.ID
+	}
 	if opts.OnKeys != nil {
 		// Before the desktop hears of the shortcut: its answer may come
 		// while this call is on its way back.
 		g.onKeys[id] = opts.OnKeys
 	}
 	g.mu.Unlock()
-	if err := onMainValue(func() error { return backend().RegisterHotkey(id, acc, opts.Description) }); err != nil {
+	if err := onMainValue(func() error {
+		return backend().RegisterHotkey(id, acc, platform.HotkeyOptions{Name: opts.ID, Description: opts.Description})
+	}); err != nil {
 		g.mu.Lock()
 		if g.byKey[key] == id {
 			delete(g.byKey, key)
@@ -828,7 +1007,7 @@ func (g *GlobalShortcutModule) UnregisterAll() {
 		ids = append(ids, id)
 	}
 	g.byKey, g.byID, g.keyByID = map[string]int{}, map[int]func(){}, map[int]string{}
-	g.onKeys, g.keys = map[int]func(string){}, map[int]string{}
+	g.onKeys, g.keys, g.names = map[int]func(string){}, map[int]string{}, nil
 	g.mu.Unlock()
 	onMain(func() {
 		for _, id := range ids {
@@ -851,6 +1030,7 @@ func (g *GlobalShortcutModule) pressed(id int) {
 func (g *GlobalShortcutModule) forgetKeys(id int) {
 	delete(g.onKeys, id)
 	delete(g.keys, id)
+	delete(g.names, id)
 }
 
 // bound tells a shortcut the keys the desktop has for it, when it has not
@@ -898,24 +1078,43 @@ type TrayOptions struct {
 	// digits share a width.
 	MonospacedTitle bool
 	ToolTip         string
+	// Removable allows the user to remove the icon from the menu bar by
+	// dragging it out while holding ⌘ (macOS). Removal hides the icon
+	// without quitting the app (Visible becomes false and OnVisibleChange
+	// fires); SetVisible(true) brings it back. Ignored on other platforms.
+	Removable bool
 	// Menu is shown when the icon is clicked.
 	Menu *Menu
 }
 
 // Tray is an icon in the menu bar (macOS) or notification area.
 type Tray struct {
-	native       platform.Tray
-	menu         *Menu
-	onClick      listeners[func()]
-	onRight      listeners[func()]
-	onAppearance listeners[func()]
+	native platform.Tray
+	// menu is the menu set last, which only the main thread reads and
+	// writes: calls of SetMenu reach it in the order they set menus.
+	menu                 *Menu
+	id                   string
+	title                string
+	toolTip              string
+	removeFromAutomation func()
+	onClick              listeners[func()]
+	onRight              listeners[func()]
+	onMenuOpen           listeners[func()]
+	onAppearance         listeners[func()]
+	onFileDrag           listeners[func(bool)]
+	onFileDrop           listeners[func([]string)]
+	onVisible            listeners[func(bool)]
 }
 
 type trayHandler struct{ t *Tray }
 
-func (h trayHandler) Clicked()           { fire(&h.t.onClick) }
-func (h trayHandler) RightClicked()      { fire(&h.t.onRight) }
-func (h trayHandler) AppearanceChanged() { fire(&h.t.onAppearance) }
+func (h trayHandler) Clicked()                    { fire(&h.t.onClick) }
+func (h trayHandler) RightClicked()               { fire(&h.t.onRight) }
+func (h trayHandler) MenuWillOpen()               { fire(&h.t.onMenuOpen) }
+func (h trayHandler) AppearanceChanged()          { fire(&h.t.onAppearance) }
+func (h trayHandler) FileDragOver(over bool)      { fire1(&h.t.onFileDrag, over) }
+func (h trayHandler) FilesDropped(paths []string) { fire1(&h.t.onFileDrop, paths) }
+func (h trayHandler) VisibleChanged(visible bool) { fire1(&h.t.onVisible, visible) }
 
 // NewTray adds an icon to the menu bar or notification area. It must be
 // called after the application is ready.
@@ -925,9 +1124,10 @@ func NewTray(opts TrayOptions) (*Tray, error) {
 	} else if !App.IsReady() {
 		panic("mygo: NewTray called before the application is ready; create trays in App.WhenReady")
 	}
-	t := &Tray{menu: opts.Menu}
+	t := &Tray{id: opts.ID, title: opts.Title, toolTip: opts.ToolTip, menu: opts.Menu}
 	var err error
 	onMain(func() {
+		linkTrays()
 		t.native, err = backend().NewTray(opts.ID, trayHandler{t})
 		if err != nil {
 			return
@@ -935,8 +1135,14 @@ func NewTray(opts TrayOptions) (*Tray, error) {
 		if opts.ID != "" {
 			t.native.SetID(opts.ID)
 		}
+		if opts.Removable {
+			t.native.SetRemovable(true)
+		}
 		if len(opts.Icon) > 0 {
 			if err = t.native.SetImage(opts.Icon, opts.IconIsTemplate); err != nil {
+				// The icon is not returned, so nothing could remove it.
+				t.native.Destroy()
+				t.native = nil
 				return
 			}
 		}
@@ -951,6 +1157,32 @@ func NewTray(opts TrayOptions) (*Tray, error) {
 		}
 		if opts.Menu != nil {
 			t.native.SetMenu(opts.Menu.snapshot())
+		}
+		if surface.TrayAutomate != nil {
+			tr := surface.TrayAutomation{
+				ID:      func() string { return t.id },
+				Title:   func() string { return t.title },
+				ToolTip: func() string { return t.toolTip },
+				Menu: func() *platform.Menu {
+					if t.menu == nil {
+						return nil
+					}
+					return t.menu.snapshot()
+				},
+				HasClick: func() bool { return t.onClick.len() > 0 },
+				Click: func() error {
+					if t.native == nil {
+						return errors.New("the tray is closed")
+					}
+					if t.onClick.len() == 0 {
+						return errors.New("the tray has no click handler")
+					}
+					fire(&t.onClick)
+					return nil
+				},
+				Invoke: func(id int) error { return t.invokeMenuItem(id) },
+			}
+			t.removeFromAutomation = surface.TrayAutomate(tr)
 		}
 	})
 	if err != nil {
@@ -977,6 +1209,48 @@ func (t *Tray) SetIcon(png []byte, template bool) error {
 	return err
 }
 
+// SetIconSize replaces the icon with a PNG image drawn at width × height
+// points (macOS), where SetIcon scales the image to 18 points tall: for
+// icons of another size, or of a width that changes, such as a sparkline.
+// The image's pixels may be at any density: a 2x PNG of 64 × 22 points is
+// 128 × 44 pixels. An empty png removes the image, leaving the title alone.
+// On Windows and Linux, which size tray icons themselves, it is SetIcon.
+func (t *Tray) SetIconSize(png []byte, template bool, width, height int) error {
+	if width < 1 || height < 1 {
+		return errors.New("mygo: Tray.SetIconSize: size must be positive")
+	}
+	var err error
+	t.do(func(n platform.Tray) { err = n.SetImageSize(png, template, width, height) })
+	return err
+}
+
+// SetAccessibilityLabel sets the accessibility label describing an image-only
+// status item (macOS). Other platforms ignore it.
+func (t *Tray) SetAccessibilityLabel(label string) {
+	t.do(func(n platform.Tray) { n.SetAccessibilityLabel(label) })
+}
+
+var trayFileDropOnce sync.Once
+
+// SetFileDropEnabled opts this status icon into native file drops (macOS).
+// Other platforms leave the icon unchanged.
+func (t *Tray) SetFileDropEnabled(enabled bool) {
+	t.do(func(n platform.Tray) {
+		if enabled {
+			trayFileDropOnce.Do(linkTrayFileDrop)
+		}
+		n.SetFileDropEnabled(enabled)
+	})
+}
+
+// OnFileDragOver observes file drag entry and exit over this status icon
+// when file drops are enabled (macOS).
+func (t *Tray) OnFileDragOver(fn func(bool)) func() { return t.onFileDrag.add(fn, false) }
+
+// OnFileDrop receives local file paths dropped onto this status icon when
+// file drops are enabled (macOS).
+func (t *Tray) OnFileDrop(fn func([]string)) func() { return t.onFileDrop.add(fn, false) }
+
 // SetTitle sets the text next to the icon (macOS). Its digits all have
 // the same width, so a number that changes, such as a rate, keeps the
 // item's width as long as the text keeps its length: pad the value to a
@@ -984,28 +1258,48 @@ func (t *Tray) SetIcon(png []byte, template bool) error {
 // digit, rather than ordinary spaces. Letters and punctuation keep their
 // own widths, so text that changes them changes the item's width, unless
 // the tray was made with TrayOptions.MonospacedTitle.
-func (t *Tray) SetTitle(title string) { t.do(func(n platform.Tray) { n.SetTitle(title) }) }
+func (t *Tray) SetTitle(title string) {
+	t.do(func(n platform.Tray) {
+		t.title = title
+		n.SetTitle(title)
+	})
+}
 
 // SetToolTip sets the hover text.
-func (t *Tray) SetToolTip(tip string) { t.do(func(n platform.Tray) { n.SetToolTip(tip) }) }
+func (t *Tray) SetToolTip(tip string) {
+	t.do(func(n platform.Tray) {
+		t.toolTip = tip
+		n.SetToolTip(tip)
+	})
+}
 
 // SetMenu sets the menu shown when the icon is clicked; nil removes it so
 // clicks reach OnClick.
 func (t *Tray) SetMenu(m *Menu) {
-	t.menu = m
 	snap := m.snapshot()
-	t.do(func(n platform.Tray) { n.SetMenu(snap) })
+	onMain(func() {
+		t.menu = m
+		if t.native != nil {
+			t.native.SetMenu(snap)
+		}
+	})
 }
 
 // PopUpMenu shows the tray menu programmatically.
 func (t *Tray) PopUpMenu() {
-	snap := t.menu.snapshot()
-	t.do(func(n platform.Tray) { n.PopUpMenu(snap) })
+	t.do(func(n platform.Tray) { n.PopUpMenu(t.menu.snapshot()) })
 }
 
 // Bounds returns the position of the icon on screen. macOS shows a menu bar
 // item on each display: Bounds is the one the user last clicked, so a window
 // placed against it, as a flyout, goes on the display the user clicked.
+//
+// Bounds is empty where the icon has no place on screen to report: on
+// Linux, whose panels never say where their icons are, and on Windows for
+// an icon the user keeps in the notification area's overflow while that
+// flyout is closed. An empty Bounds does not mean the icon is gone: MyGo
+// adds every icon again when the notification area restarts, so don't
+// rebuild the tray on it.
 func (t *Tray) Bounds() Rectangle {
 	return onMainValue(func() Rectangle {
 		if t.native == nil {
@@ -1019,15 +1313,56 @@ func (t *Tray) Bounds() Rectangle {
 func (t *Tray) Destroy() {
 	onMain(func() {
 		if t.native != nil {
+			if t.removeFromAutomation != nil {
+				t.removeFromAutomation()
+				t.removeFromAutomation = nil
+			}
 			t.native.Destroy()
 			t.native = nil
 		}
 	})
 }
 
+func (t *Tray) invokeMenuItem(id int) error {
+	if t.native == nil {
+		return errors.New("the tray is closed")
+	}
+	m := t.menu.snapshot()
+	var item *platform.MenuItem
+	var find func(*platform.Menu)
+	find = func(menu *platform.Menu) {
+		if menu == nil || item != nil {
+			return
+		}
+		for _, it := range menu.Items {
+			if it.ID == id {
+				item = it
+				return
+			}
+			find(it.Submenu)
+		}
+	}
+	find(m)
+	if item == nil {
+		return fmt.Errorf("the tray has no menu item %d", id)
+	}
+	if !item.Enabled {
+		return errors.New("the tray menu item is disabled")
+	}
+	if item.Type == platform.MenuItemSeparator {
+		return errors.New("the tray menu item is a separator")
+	}
+	if item.Type == platform.MenuItemSubmenu || item.Submenu != nil {
+		return errors.New("the tray menu item is a submenu")
+	}
+	menuItemClicked(id, nil)
+	return nil
+}
+
 // OnClick is called when the icon is clicked and it has no menu. On Linux
-// it is the panel's activation as well: GNOME's AppIndicator extension
-// sends it for a double click, and opens the menu for a single one after
+// it is the panel's activation (StatusNotifierItem's Activate): KDE
+// Plasma, waybar and quickshell send it for a click, GNOME's AppIndicator
+// extension for a double click, opening the menu for a single one after
 // the double click time. While nothing listens the icon answers no
 // activation, so its menu still opens on the first click.
 func (t *Tray) OnClick(fn func()) func() {
@@ -1050,12 +1385,23 @@ func (t *Tray) activatable() {
 // on macOS.
 func (t *Tray) OnRightClick(fn func()) (off func()) { return t.onRight.add(fn, false) }
 
+// OnMenuWillOpen is called on the main thread as the icon's menu opens,
+// for a menu that shows live state, as latencies or a sorted list, built
+// as it opens rather than pushed with SetMenu while it is closed: a SetMenu
+// or an item's Set method in fn changes the menu that opens. On macOS and
+// Windows the menu waits for fn; on Linux the panel asks as it opens the
+// menu (dbusmenu's AboutToShow) and shows the changes as they come. Give
+// the items of a menu made again the same MenuItem.ID: on Linux they keep
+// their places, so a menu that is open stays open. It is not called for an
+// icon with no menu (SetMenu(nil)).
+func (t *Tray) OnMenuWillOpen(fn func()) (off func()) { return t.onMenuOpen.add(fn, false) }
+
 // Dark reports whether the bar the icon shows on is dark: the macOS menu
 // bar, as AppKit tints its items (by the system's appearance, or the
 // wallpaper under a translucent menu bar), or the Windows taskbar, in
 // the system's mode, which may differ from the apps'. On Linux, where
-// AppIndicator tells nothing of the panel, it is the desktop's color
-// scheme (the settings portal's color-scheme), false without a portal.
+// panels tell nothing of their theme, it is the desktop's color scheme
+// (the settings portal's color-scheme), false without a portal.
 //
 // A template icon (TrayOptions.IconIsTemplate) follows the bar by itself:
 // Dark is for an icon in color, as one drawing its measures in theirs,
@@ -1070,11 +1416,30 @@ func (t *Tray) Dark() bool {
 // again.
 func (t *Tray) OnAppearanceChange(fn func()) (off func()) { return t.onAppearance.add(fn, false) }
 
+// Visible reports whether the icon is currently shown. On macOS, it becomes
+// false when the user removes a Removable icon by dragging it out of the
+// menu bar while holding ⌘, or after SetVisible(false).
+func (t *Tray) Visible() bool {
+	return onMainValue(func() bool { return t.native != nil && t.native.Visible() })
+}
+
+// SetVisible shows or hides the icon. Calling SetVisible(true) restores an
+// icon that the user removed from the macOS menu bar with ⌘-drag.
+func (t *Tray) SetVisible(visible bool) { t.do(func(n platform.Tray) { n.SetVisible(visible) }) }
+
+// OnVisibleChange is called on the main thread when the icon's visibility
+// changes, such as when the user removes a Removable icon from the macOS
+// menu bar by dragging it out while holding ⌘.
+func (t *Tray) OnVisibleChange(fn func(visible bool)) (off func()) {
+	return t.onVisible.add(fn, false)
+}
+
 // NotificationOptions configures a desktop notification.
 type NotificationOptions struct {
-	// ID identifies the notification: App.OnNotificationClick receives
-	// it, also after the app has quit and been launched again, and showing
-	// a notification with the ID of one still shown replaces that one.
+	// ID identifies the notification: App.OnNotificationClick and
+	// App.OnNotificationAction receive it, also after the app has quit and
+	// been launched again, and showing a notification with the ID of one
+	// still shown replaces that one.
 	// Empty gives it an ID of its own.
 	ID       string
 	Title    string
@@ -1082,6 +1447,12 @@ type NotificationOptions struct {
 	Body     string
 	// Silent suppresses the notification sound.
 	Silent bool
+	// Level is how much the notification interrupts the user: the default,
+	// NotificationActive, shows a banner and plays the sound;
+	// NotificationPassive puts it straight into the system's notification
+	// history, with no banner and no sound, where the platform has such a
+	// mode. See NotificationLevel for what each platform does.
+	Level NotificationLevel
 	// Group gathers the notifications that share it in one stack of
 	// Notification Center (macOS), such as the messages of a conversation.
 	// Empty leaves them in the app's.
@@ -1100,7 +1471,92 @@ type NotificationOptions struct {
 	// the communication fails, it shows the ordinary notification.
 	// Other platforms ignore Sender. NewNotification copies it and Avatar.
 	Sender *NotificationSender
+	// Actions are buttons on the notification, such as "Mark as read",
+	// in their order. The user's tap of one reaches the notification's
+	// OnAction and App.OnNotificationAction with the action's ID, removes
+	// the notification, and is no click: OnClick does not hear it. macOS
+	// shows them as the notification's buttons, through a category that
+	// MyGo registers for each set of actions before it adds the first
+	// notification with the set. Linux gives them to the desktop's
+	// notification service, which shows them as buttons where it can.
+	// iOS shows them as macOS does, with categories of the same names.
+	// Android adds them to the notification as its action buttons.
+	// Windows, whose notification-area balloons have no buttons, and
+	// browsers ignore them.
+	//
+	// NewNotification copies them, leaves out an action whose ID or Title
+	// is empty or whose ID an earlier one has, and keeps the first 3 of
+	// the rest, as phones show no more.
+	Actions []NotificationAction
 }
+
+// maxNotificationActions is the number of actions a notification keeps,
+// Android's limit.
+const maxNotificationActions = 3
+
+// NotificationAction is a button on a notification
+// (NotificationOptions.Actions).
+type NotificationAction struct {
+	// ID is what Notification.OnAction and App.OnNotificationAction
+	// receive when the user taps the action.
+	ID string
+	// Title is the button's label.
+	Title string
+	// Foreground marks an action that opens the app, as a click does.
+	// Without it the action is for the app to do in the background, such
+	// as marking a message read. macOS activates the app for it, and
+	// launches an app that is not running for any action. On Linux the
+	// app's listener presents its window, as for a click, with the
+	// activation token the notification service gave the tap, which the
+	// listener of a background action does not get. iOS and Android open
+	// the app for a Foreground action; for another one they start an app
+	// that is not running in the background, without showing it, and may
+	// end it soon after the listeners ran: work that takes longer holds
+	// Power.KeepRunning, from the listener, as Android lets an app start
+	// its foreground service right after the user tapped its notification.
+	Foreground bool
+	// Destructive marks an action that deletes or cannot be undone, for
+	// the systems that show such buttons apart: macOS and iOS show its
+	// title in red. Linux and Android ignore it.
+	Destructive bool
+}
+
+// NotificationLevel is how much a notification interrupts the user, as
+// macOS's interruption levels.
+//
+// macOS 12+ and iOS 15+ give it to the notification as its
+// interruptionLevel, and older versions ignore it. Android posts a passive
+// notification to a channel of minimum importance, in the notification
+// shade only, with no icon in the status bar, no sound and no pop-up, and
+// a time-sensitive one as an active one. Windows has no history-only mode
+// for its notification-area balloons, which it shows as toasts: a passive
+// notification is shown as an ordinary one without sound (as Silent), its
+// toast still pops up, and a time-sensitive one is shown as an active one.
+// Linux ignores the level.
+type NotificationLevel int
+
+const (
+	// NotificationActive is the default: the notification shows a banner
+	// and plays its sound (unless Silent), and waits in the system's
+	// notification history.
+	NotificationActive NotificationLevel = iota
+	// NotificationPassive puts the notification straight into the
+	// notification history, with no banner and no sound, also while the
+	// app is in the foreground: Notification Center on macOS and iOS, the
+	// notification shade on Android. It suits an app that already alerted
+	// the user in its own window, as a tray app's panel, and keeps the
+	// event for a user who was away. Windows still shows it, silent (see
+	// NotificationLevel).
+	NotificationPassive
+	// NotificationTimeSensitive asks macOS and iOS to show the
+	// notification at once, through a Focus that allows time-sensitive
+	// notifications, and keep it on screen longer. The app needs the
+	// com.apple.developer.usernotifications.time-sensitive entitlement
+	// (Time Sensitive Notifications in Xcode's capabilities); without it
+	// the system does not treat the notification as time-sensitive. Other
+	// platforms show it as an active one.
+	NotificationTimeSensitive
+)
 
 // NotificationSender is the sender of an incoming direct message.
 type NotificationSender struct {
@@ -1115,9 +1571,10 @@ type NotificationSender struct {
 
 // Notification is a desktop notification.
 type Notification struct {
-	id      string
-	opts    NotificationOptions
-	onClick listeners[func()]
+	id       string
+	opts     NotificationOptions
+	onClick  listeners[func()]
+	onAction listeners[func(string)]
 }
 
 var notifications struct {
@@ -1131,6 +1588,22 @@ var notifications struct {
 func NotificationsSupported() bool {
 	needsApp("NotificationsSupported")
 	return onMainValue(func() bool { return backend().NotificationsSupported() })
+}
+
+// NotificationSendersSupported reports whether the running app can display
+// sender avatars via NotificationOptions.Sender (macOS communication
+// notifications). It is read-only and never requests permission or shows a
+// notification. On platforms without communication notifications it returns
+// false.
+func NotificationSendersSupported() bool {
+	needsApp("NotificationSendersSupported")
+	return onMainValue(func() bool {
+		b := backend()
+		if sb, ok := b.(interface{ NotificationSendersSupported() bool }); ok {
+			return sb.NotificationSendersSupported()
+		}
+		return notificationSendersSupported(b)
+	})
 }
 
 // WebViewAvailable reports whether the system webview is there, and so
@@ -1161,6 +1634,8 @@ func NotificationsSupported() bool {
 // which leaves WebView2 out, reports false.
 func WebViewAvailable() bool { return backend().WebViewAvailable() }
 
+var notificationImagesOnce, notificationActionsOnce sync.Once
+
 // NewNotification creates a notification; call Show to display it.
 func NewNotification(opts NotificationOptions) *Notification {
 	id := opts.ID
@@ -1170,7 +1645,7 @@ func NewNotification(opts NotificationOptions) *Notification {
 	}
 	opts.Image = slices.Clone(opts.Image)
 	if len(opts.Image) > 0 {
-		linkNotificationImages()
+		notificationImagesOnce.Do(linkNotificationImages)
 	}
 	if opts.Sender != nil {
 		sender := *opts.Sender
@@ -1179,7 +1654,28 @@ func NewNotification(opts NotificationOptions) *Notification {
 		opts.Sender = &sender
 		enableNotificationSenders()
 	}
+	opts.Actions = notificationActions(opts.Actions)
+	if len(opts.Actions) > 0 {
+		notificationActionsOnce.Do(linkNotificationActions)
+	}
 	return &Notification{id: id, opts: opts}
+}
+
+// notificationActions returns a copy of actions without those whose ID or
+// Title is empty or whose ID an earlier one has, the first
+// maxNotificationActions of them.
+func notificationActions(actions []NotificationAction) []NotificationAction {
+	var out []NotificationAction
+	for _, a := range actions {
+		if len(out) == maxNotificationActions {
+			break
+		}
+		if a.ID == "" || a.Title == "" || slices.ContainsFunc(out, func(b NotificationAction) bool { return b.ID == a.ID }) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // ID returns the notification's ID: NotificationOptions.ID, or the one it
@@ -1235,11 +1731,15 @@ func (n *Notification) ShowContext(ctx context.Context) error {
 			Subtitle: n.opts.Subtitle,
 			Body:     n.opts.Body,
 			Silent:   n.opts.Silent,
+			Level:    platform.NotificationLevel(n.opts.Level),
 			Group:    n.opts.Group,
 			Image:    n.opts.Image,
 		}
 		if s := n.opts.Sender; s != nil {
 			note.Sender = &platform.NotificationSender{ID: s.ID, Name: s.Name, Avatar: s.Avatar}
+		}
+		for _, a := range n.opts.Actions {
+			note.Actions = append(note.Actions, platform.NotificationAction(a))
 		}
 		backend().ShowNotification(note, func(err error) {
 			complete(err, false)
@@ -1278,12 +1778,30 @@ func (n *Notification) ShowContext(ctx context.Context) error {
 	return err
 }
 
-// Close removes the notification.
+// Close removes the notification, unless another one sharing its ID is
+// shown: then that one replaced this one, which is already gone, and
+// closing must not remove the replacement. A notification with the ID of
+// one an earlier run showed, which no notification of this run holds,
+// removes that one.
 func (n *Notification) Close() {
 	notifications.Lock()
+	if current := notifications.byID[n.id]; current != nil && current != n {
+		notifications.Unlock()
+		return
+	}
 	delete(notifications.byID, n.id)
 	notifications.Unlock()
-	onMain(func() { backend().RemoveNotification(n.id) })
+	onMain(func() {
+		// A replacement shown since this Close posted may own the
+		// ID by now: remove only if none does, as the cancellation
+		// cleanup in Show does.
+		notifications.Lock()
+		replaced := notifications.byID[n.id] != nil
+		notifications.Unlock()
+		if !replaced {
+			backend().RemoveNotification(n.id)
+		}
+	})
 }
 
 // ClearNotifications removes the app's notifications, on macOS those of
@@ -1301,6 +1819,29 @@ func ClearNotifications() {
 
 // OnClick is called when the user clicks the notification.
 func (n *Notification) OnClick(fn func()) (off func()) { return n.onClick.add(fn, false) }
+
+// OnAction is called with the ID of the action
+// (NotificationOptions.Actions) the user taps on the notification, which
+// is gone then: the system removed it, or MyGo did.
+func (n *Notification) OnAction(fn func(action string)) (off func()) {
+	return n.onAction.add(fn, false)
+}
+
+// notificationAction reports the user's tap of an action: the
+// notification is gone, and a Notification showing its ID again is a new
+// one, which Close of this one must not remove.
+func notificationAction(id, action string) {
+	notifications.Lock()
+	n := notifications.byID[id]
+	delete(notifications.byID, id)
+	notifications.Unlock()
+	if n != nil {
+		fire1(&n.onAction, action)
+	}
+	for _, fn := range App.onNotificationAction.snapshot() {
+		fn(id, action)
+	}
+}
 
 func notificationClicked(id string) {
 	notifications.Lock()

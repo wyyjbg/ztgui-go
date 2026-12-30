@@ -107,12 +107,17 @@ func (s *EngineSource) reconnectLight() error {
 		return err
 	}
 	// 旧会话必须关掉：ConnectBest 已经不留未选中的连接（§7-C1），这里再把被换掉的那条也收掉。
-	if old != nil {
+	current, live := eng.Src.(*engine.TDXSource)
+	if live {
+		current.ReplaceClient(cli)
+	} else if old != nil {
 		_ = old.Close()
 	}
 	s.mu.Lock()
 	s.cli = cli
-	eng.Src = engine.NewTDXSource(cli)
+	if !live {
+		eng.Src = engine.NewTDXSource(cli)
+	}
 	s.netSuspect = false
 	s.mu.Unlock()
 	return nil
@@ -153,38 +158,50 @@ func (s *EngineSource) healSuspectLink() {
 func (s *EngineSource) handleNetFailure(why string) error {
 	s.mu.Lock()
 	s.roundFails++
-	roundFails := s.roundFails
+	roundFails, lightFails := s.roundFails, s.lightFails
 	s.mu.Unlock()
 
 	upgrade := ""
 	if s.engSnapshot() == nil {
 		upgrade = "引擎还没装载成功过（没有可复用的东西）"
-	} else if s.lightFails >= lightFailsToFullBoot {
-		upgrade = fmt.Sprintf("轻连已连续失败 %d 次（门槛 %d）", s.lightFails, lightFailsToFullBoot)
+	} else if lightFails >= lightFailsToFullBoot {
+		upgrade = fmt.Sprintf("轻连已连续失败 %d 次（门槛 %d）", lightFails, lightFailsToFullBoot)
 	} else if roundFails >= roundFailsToFullBoot {
 		upgrade = fmt.Sprintf("连续 %d 轮取不到数（门槛 %d）：会话能建，站点不可信", roundFails, roundFailsToFullBoot)
 	}
 	if upgrade != "" {
 		s.logf("取数通道：升级**整 boot**（重新选站+重读板块/名称/日历/缓存/断点状态；原因：%s；本轮失败：%s）", upgrade, why)
-		s.lightFails = 0
 		// 整 boot 前把旧会话丢掉：boot 看到 cli==nil 就会重新拨站（与旧行为一致）。
 		s.mu.Lock()
+		s.lightFails = 0
 		old := s.cli
 		s.cli = nil
 		s.mu.Unlock()
 		if old != nil {
-			_ = old.Close()
+			src, _ := s.src()
+			if c, ok := src.(*engine.TDXSource); ok {
+				_ = c.Close()
+			} else {
+				_ = old.Close()
+			}
 		}
 		return s.runFullBoot()
 	}
 	s.logf("取数通道：轻连（只重建 7709 会话，**复用** 日历/板块/名称/缓存/断点状态；本轮失败：%s）", why)
+	s.mu.Lock()
 	s.lightTries++
+	s.mu.Unlock()
 	if err := s.reconnectLight(); err != nil {
+		s.mu.Lock()
 		s.lightFails++
-		s.logf("取数通道：轻连失败（连续 %d 次，到 %d 次就升级整 boot）：%v", s.lightFails, lightFailsToFullBoot, err)
+		lightFails = s.lightFails
+		s.mu.Unlock()
+		s.logf("取数通道：轻连失败（连续 %d 次，到 %d 次就升级整 boot）：%v", lightFails, lightFailsToFullBoot, err)
 		return err
 	}
+	s.mu.Lock()
 	s.lightFails = 0
+	s.mu.Unlock()
 	s.logf("取数通道：轻连成功 → 会话 %s（板块/日历/缓存/状态都没重载）", s.site())
 	return nil
 }

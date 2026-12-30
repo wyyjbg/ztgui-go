@@ -201,9 +201,7 @@ func (m *Engine) yesterdayPool(daysBack int) (string, []YPoolItem) {
 					p.logf("昨日涨停池换回 7709 日线自算：%s 共 %d 只（之前用东财顶上）", prev, len(items))
 				}
 				p.ypoolFallback = false
-				if m.PoolSrc == "" {
-					m.PoolSrc = "7709日线"
-				}
+				m.setPoolSource("7709日线", false)
 				return prev, items
 			}
 			// 7709 那份还没扫出来（后台在扫全市场 5,500+ 只日线；站点慢的时候要好几分钟）。
@@ -274,9 +272,7 @@ func (m *Engine) yesterdayPool(daysBack int) (string, []YPoolItem) {
 				p.ypoolSrc = "东财涨停池(7709池未扫出)"
 			}
 			p.ypoolFail = 0
-			if m.PoolSrc == "" {
-				m.PoolSrc = "东财涨停池"
-			}
+			m.setPoolSource("东财涨停池", false)
 			return d, items
 		}
 	}
@@ -529,7 +525,7 @@ func (m *Engine) PromotionStats() *PromoResult {
 	}
 	src := p.ypoolSrc
 	if src == "" {
-		src = m.PoolSrc // Python: getattr(self,'_ypool_src','') or self.pool_src or ''
+		src = m.poolSource() // Python: getattr(self,'_ypool_src','') or self.pool_src or ''
 	}
 	res := &PromoResult{
 		PrevDate: prev, YTotal: len(ypool), Lines: lines, Groups: groups,

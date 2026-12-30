@@ -74,10 +74,12 @@ func (m *Engine) Status() map[string]any {
 	for k := range m.tickSum {
 		tickCodes[k.code] = true
 	}
+	m.poolMu.Lock()
 	poolDates := make([]string, 0, len(m.poolCache))
 	for d := range m.poolCache {
 		poolDates = append(poolDates, d)
 	}
+	m.poolMu.Unlock()
 	deadDates := m.DeadPoolDates()
 	return map[string]any{
 		"date":             m.Opts.Date,
@@ -89,7 +91,7 @@ func (m *Engine) Status() map[string]any {
 		"sealed":           sealed,
 		"touch":            touch,
 		"fall":             fall,
-		"pool_src":         orDash(m.PoolSrc),
+		"pool_src":         orDash(m.poolSource()),
 		"tdx_dead":         m.TDXDead,
 		"precise":          m.Opts.Precise,
 		"bars_cached":      len(barsCodes),

@@ -2,14 +2,8 @@
 // 前端在 goapp\frontend\）共用同一批后端：internal/api 的绑定 + internal/present 的显示口径，
 // 本包只负责「把快照画出来」，**不碰引擎内部结构**。
 //
-// 三条线程规矩（换 UI 最容易出事的地方，先写在这）：
-//
-//  1. view() 每帧重跑，只许读**已经算好的快照**。绝不在 view 里调 App.*（取数）——
-//     CycleSnapshot(20 日) 一轮就是 271 个请求，放到 UI 线程上窗口直接僵住。
-//  2. 取数只在 worker goroutine 里做（节拍 + 各自 TTL 闸门）。取完通过 win.Update(fn)
-//     把「写状态」这件事挪回 UI 线程执行 —— 于是快照的读写与 view 天然串行，没有竞态。
-//     （MyGo 的 Update 就是给这个用的：docs/ui/views.md#change-the-state）
-//  3. present.Grid（表顺序/排序/过滤/选中）非并发安全，与 Engine 同规矩：只在 UI 线程（Update 里）改。
+// 视图只在挂载时构建。行情扫描、图表和周期计算在后台完成，
+// 通过窗口上下文提交数据，并通知受影响的绑定。Grid 和图表缓存只在 UI 线程更改。
 package uiapp
 
 import (
@@ -30,6 +24,11 @@ type Model struct {
 	hub *push.Hub
 
 	// ---- 页签 ----
+	// 业务数据由 UI 线程提交。只有对应区域订阅其变更，后台线程不接触信号。
+	changed struct {
+		header, footer, promo, cycle, trend, hot, logs, chart, detail ui.Signal[struct{}]
+	}
+	active *ui.Signal[int]
 	tab    int
 	tabsOn []string // 页签名（顺序固定，见 tabs()）
 
@@ -38,12 +37,20 @@ type Model struct {
 	// raw 是本轮取回来的原始行快照（已按 grid 的顺序排好；CSV/详情区都从这里取）
 	raw []map[string]any
 	// 过滤：搜索框文本 + 状态勾选（口径与 table.js 一致：包含匹配、代码或名称任一命中）
-	filterText    string
-	filterApplied string // 上一次真正应用到 Grid.Filter 的文本（MyGo 每帧读回绑定值，只有变了才重设）
+	filterText string
 
 	// 顶栏精简后（2026-12-01）这里只剩图表重取的触发位。取数模式/整行着色/周期天数
 	// 三样随控件一起删了：模式走 --mode，着色一律不着色，周期天数用 cycleDaysDefault。
-	needCharts bool // 选中一行（或 F5）置位，下一拍 force 重取右侧两张图
+	marketVersion         uint64
+	chartSeq              uint64
+	chartPending          bool
+	minuteStale, dayStale bool
+	target                chartTarget
+	minutePlot            *minutePlot
+	dayPlot               *dayPlot
+	trendSeq              uint64
+	trendParams           trendQuery
+	needCharts            bool // 选中一行（或 F5）置位，下一拍 force 重取右侧两张图
 	// selectPref：--select 给的代码，第一轮行到手就选中它（生效点在 autoSelectFirst）。
 	// 空 = 照旧口自动选第一行。为什么要有：右侧两张图跟着选中行走，
 	// 而排障要看的往往是某一**只**（603306 那种「只有沪市读不到」的现场）。
@@ -109,10 +116,10 @@ type Model struct {
 	eventsGrid *present.Grid
 	events     []map[string]any // 累计的事件（alert:seal / status 里的变化 / 引擎推的事件），EventRows 要吃整个数组
 	logs       []logLine
-	// logScroll 日志页的滚动状态：MyGo 每帧从这里读、也把用户滚出来的位置写回这里
-	// （vendor ui/scroll.go:55-59）。放 Model 而不是包级变量：一次运行 = 一个 Model，
-	// 测试各自 newModel 就不会接上一个用例的滚动位置（包级变量逼着每个用例手动清零，那是味道）。
-	logScroll ui.ScrollState
+	// 每个窗口独立保留日志页的位置。
+	logScroll *ui.ScrollState
+	logList   *ui.ListElement[int, int]
+	logOffset int
 	// exportBusy「另存为」对话框是否已经开着（0/1，走 atomic 不走布尔）：对话框是模态的，
 	// 开着期间主循环仍会 drain 排在后面的闭包（vendor mygo/loop.go:34-37 的注释就写了「a modal dialog」），
 	// 用户再点一次就该排第二个框 —— 所以这一位必须原子。
@@ -137,7 +144,7 @@ type Model struct {
 	// sidePct：左（表）在「主体 + 右侧图表」这一排里占的百分比，0..100。
 	// chartPct：分时在右侧那一列的两张图里占的百分比，0..100，默认 50 = 1:1。
 	// 这两个值由 ui.SplitPercent 自己写（拖分隔线/按方向键时，vendor ui/split.go:133-146），
-	// 界面每帧读；不存进 Settings 也不参与取数口径 —— 旧口那侧是 CSS 写死的百分比
+	// 由分栏信号同步；不存进 Settings 也不参与取数口径 —— 旧口那侧是 CSS 写死的百分比
 	// （`#side{flex:0 0 34%}` style.css:117、`.chartbox{flex:1 1 50%}` style.css:121），**没有可拖这回事**，
 	// 所以「能拖」是有意比旧口多出来的能力：默认值照旧口，改完只在本次运行里有效（重启回默认）。
 	sidePct  float32
@@ -149,16 +156,22 @@ type Model struct {
 	bootAt     time.Time
 	firstPaint time.Duration
 
-	// lists 每张表一份 MyGo 列表状态（滚动位置/选中下标/排序回传），**按表名分开**：
+	// lists 每张表一份 MyGo 列表状态（滚动位置/选中主键/排序回传），**按表名分开**：
 	// 切页签回来时滚动位置不该被另一张表覆盖。
 	lists map[string]*listState
 }
 
 // listState 一张表的界面侧状态。Grid 是口径（顺序/排序规则），这份是「用户滚到哪、点了哪行」。
 type listState struct {
-	ls      ui.ListState
-	sortO   ui.SortOrder
-	lastSel int // 上一次 MyGo 报回来的选中下标（-1=没选），用来认出「用户刚点了哪行」
+	ls       *ui.ListElement[present.Row, string]
+	scroll   *ui.ScrollState
+	rows     ui.Signal[struct{}]
+	selected *ui.Signal[string]
+	order    *ui.Signal[ui.SortOrder]
+}
+
+func newListState() *listState {
+	return &listState{scroll: ui.NewScrollState(), selected: ui.NewSignal(""), order: ui.NewSignal(ui.SortOrder{})}
 }
 
 type logLine struct {
@@ -205,9 +218,13 @@ func newModel(app *api.App, hub *push.Hub) *Model {
 	m.trendGrid = api.ViewGrid("trend")
 	m.eventsGrid = api.ViewGrid("event")
 	m.grid.Select("")
+	m.trendParams = m.trendQuery()
+	m.logScroll = ui.NewScrollState()
+	m.active = ui.NewSignal(m.tab)
 	m.lists = map[string]*listState{}
 	for _, name := range []string{"row", "phase", "hot", "trend", "event"} {
-		m.lists[name] = &listState{lastSel: -1, ls: ui.ListState{RowHeight: 20}}
+
+		m.lists[name] = newListState()
 	}
 	return m
 }
@@ -232,7 +249,8 @@ func (m *Model) listOf(table string) *listState {
 	if ls, ok := m.lists[table]; ok {
 		return ls
 	}
-	ls := &listState{lastSel: -1, ls: ui.ListState{RowHeight: 20}}
+
+	ls := newListState()
 	m.lists[table] = ls
 	return ls
 }
@@ -253,12 +271,14 @@ func (m *Model) applyCycle(cyc map[string]any, at time.Time) {
 	if cyc == nil {
 		return
 	}
+	defer m.changed.cycle.Notify()
 	m.cycle, m.cycleAt = cyc, at
 	// **一律走 anyMaps/identityMaps**：CycleData 的 Go 返回是 []*cycle.Row 与
 	// map[string]map[string][]*cycle.Identity（cycle/data.go:113-116），
 	// 直接断言 []map[string]any 必然失败 —— 相位表/温度/辨识度三页会一起变空且不报错。
 	if ph := anyMaps(cyc["rows"]); ph != nil {
 		m.phaseGrid.SetAll(ph)
+		m.syncList("phase")
 	}
 	if idt := identityMaps(cyc["identity"]); idt != nil {
 		m.ident = m.app.IdentCards(idt)

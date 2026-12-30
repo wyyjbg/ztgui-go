@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -54,10 +55,10 @@ func TestAutoSelectFirstRowFollowsOldUI(t *testing.T) {
 func TestRowLegendPaintsSwatches(t *testing.T) {
 	u := &uiRuntime{m: newModel(nil, nil)}
 	u.m.grid.SetAll(fakeRows(40))
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Shrink(0).Children(func() {
-			u.rowLegend(c)
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0), s.NoShrink(true)).Children(func() {
+			u.rowLegend()
 		})
 	}, 1520, 60)
 	tt.Frame()
@@ -65,7 +66,7 @@ func TestRowLegendPaintsSwatches(t *testing.T) {
 
 	for _, want := range []struct {
 		name string
-		col  ui.Color
+		col  s.Color
 	}{
 		{"封板", LegSealed}, {"触板/炸板", LegTouch}, {"跌回", LegFall},
 	} {
@@ -103,10 +104,10 @@ func TestPhaseLegendMetaAndSwatches(t *testing.T) {
 		}
 	}
 	u.m.tab = i
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Shrink(0).Children(func() {
-			u.phaseLegend(c)
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0), s.NoShrink(true)).Children(func() {
+			u.phaseLegend()
 		})
 	}, 1520, 60)
 	tt.Frame()
@@ -173,10 +174,10 @@ func TestSidePanelSurvivesWideTable(t *testing.T) {
 	if !u.sideVisible() {
 		t.Fatalf("涨停页本该显示侧栏（旧口 SIDE_TABS：app.js:1426）")
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Children(func() {
-			u.mainPanes(c)
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+			u.mainPanes()
 		})
 	}, 1520, 920)
 	tt.Frame()
@@ -207,7 +208,7 @@ func TestSidePanelSurvivesWideTable(t *testing.T) {
 
 // countNearIn 只数落在某区域（谓词 in）里的像素：页头那行只在顶部，
 // 不限制区域就会把表里的红/橙徽章一起算进来，测试就成了「反正能过」。
-func countNearIn(img image.Image, want ui.Color, tol int, in func(x, y int) bool) int {
+func countNearIn(img image.Image, want s.Color, tol int, in func(x, y int) bool) int {
 	n := 0
 	r0 := img.Bounds()
 	for y := r0.Min.Y; y < r0.Max.Y; y++ {

@@ -17,6 +17,7 @@ import (
 	"dingpan/internal/api"
 	"dingpan/internal/present"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -163,10 +164,10 @@ func TestHeatCellPaintsBlock(t *testing.T) {
 	}
 	u := &uiRuntime{m: newModel(nil, nil)}
 	imgOf := func(td any) *image.RGBA {
-		tt := ui.NewTester(func(c *ui.Context) {
-			applyBrandTheme(c)
-			ui.Row(c).Fill().Children(func() {
-				u.drawCell(c, g, present.Row{"name": "甲", "td": td}, col, 0)
+		tt := ui.NewTester(func() {
+			applyBrandTheme()
+			ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				u.drawCell(g, present.Row{"name": "甲", "td": td}, col, 0)
 			})
 		}, 120, 26)
 		tt.Frame()

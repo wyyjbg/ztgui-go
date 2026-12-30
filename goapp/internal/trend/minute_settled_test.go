@@ -10,6 +10,7 @@ package trend
 //	③ 未定盘 → 照旧每次都发（也不吃缓存，盘中那一段绝不能省）。
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 type minSpyClient struct {
 	bars     []tdx.Bar
 	ptsByDat map[int][]tdx.MinutePoint
+	minErr   error
 	minCalls int
 	minDates []int
 }
@@ -36,7 +38,28 @@ func (c *minSpyClient) Bars(market int, code string, category, start, count int,
 func (c *minSpyClient) MinuteAt(market int, code string, date int) ([]tdx.MinutePoint, error) {
 	c.minCalls++
 	c.minDates = append(c.minDates, date)
-	return c.ptsByDat[date], nil
+	return c.ptsByDat[date], c.minErr
+}
+
+func TestBlockMinuteConnectionFailureIsNotHoliday(t *testing.T) {
+	ResetNetBars()
+	defer ResetNetBars()
+	date, prev := 20260104, 20251231
+	data := &blocks.Data{Blocks: map[string]map[string]blocks.BlockMeta{
+		"GN": {"甲概念": {Index: "880901"}}}}
+	c := &minSpyClient{
+		bars:     []tdx.Bar{{D: "20251231", O: 101, C: 100, H: 102, L: 99}},
+		ptsByDat: map[int][]tdx.MinutePoint{prev: {{Time: "15:00", Price: 100, Vol: 1}}},
+		minErr:   errors.New("连接中断"),
+	}
+	opts := MinuteOpts{Name: "甲概念", Market: 1, Cli: c, Data: data, Date: &date, Cache: NewCache()}
+	if _, ok := BlockMinute(opts); ok || c.minCalls != 1 || c.minDates[0] != date {
+		t.Fatalf("网络异常时误判休市并回退：%v", c.minDates)
+	}
+	c.minErr = nil
+	if res, ok := BlockMinute(opts); !ok || res["date"] != prev || c.minCalls != 3 {
+		t.Fatalf("正常空响应没有回退到最近交易日：%v，%v", c.minDates, res)
+	}
 }
 
 func (c *minSpyClient) DayBar(market int, code string, date, maxRows int) (*tdx.BarOHLC, error) {

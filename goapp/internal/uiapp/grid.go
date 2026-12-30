@@ -10,10 +10,10 @@ package uiapp
 //  3. 逐格取单元格（g.Cell）而不是每格重算整行（g.Cells）：241×17 时后者是 17 倍的白工。
 
 import (
-	"log"
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"dingpan/internal/present"
@@ -31,15 +31,10 @@ type tableOpts struct {
 }
 
 // drawTable 画一张表。只读 Grid；用户的点击通过 setSort/selectRow 回到 Model。
-func (u *uiRuntime) drawTable(c *ui.Context, o tableOpts) {
+func (u *uiRuntime) drawTable(o tableOpts) {
 	g := u.m.gridOf(o.table)
 	if g == nil {
-		u.note(c, "没有这张表的列定义："+o.table)
-		return
-	}
-	rows := g.Rows()
-	if len(rows) == 0 {
-		u.note(c, orDash(o.empty))
+		u.note("没有这张表的列定义：" + o.table)
 		return
 	}
 	st := u.m.listOf(o.table)
@@ -59,79 +54,61 @@ func (u *uiRuntime) drawTable(c *ui.Context, o tableOpts) {
 	if rowHeight <= 0 {
 		rowHeight = 20
 	}
-	st.ls.Sort = &st.sortO
-	st.ls.Selected = &st.lastSel
-	st.ls.RowHeight = rowHeight
-	st.ls.Key = func(row int) any {
-		if row >= 0 && row < len(rows) {
-			return g.KeyOf(rows[row])
-		}
-		return row
+	items := func() []present.Row {
+		st.rows.Get()
+		return g.Rows()
 	}
-
-	el := ui.Table(c, &st.ls, cols, len(rows), func(row, col int) {
-		if !u.cellSeen {
-			u.cellSeen = true
-			log.Printf("渲染自证：cell 回调首次被调用 row=%d col=%d", row, col)
+	ui.Show(func() bool { st.rows.Get(); return g.Visible() > 0 }, func() {
+		tb := ui.Table(items, g.KeyOf, cols, func(row present.Row, col int) {
+			u.cellsBuilt++
+			u.drawCell(g, row, g.Cols[col], col)
+		}).RowHeight(rowHeight).KeepOffset(true).Select(st.selected).Style(style.Grow(1), style.MinWidth(0))
+		tb.Rows.TrackScroll(st.scroll)
+		st.ls = tb.Rows
+		ui.OnCleanup(func() {
+			if st.ls == tb.Rows {
+				st.ls = nil
+			}
+		})
+		ui.Watch(st.selected.Get, func(key, _ string) {
+			if u.m.currentTable() != o.table || key == "" || key == g.SelKey() {
+				return
+			}
+			u.m.selectRow(key)
+			if u.m.needCharts {
+				u.requestRefresh()
+			}
+		})
+		if o.sortable {
+			tb.Sort(st.order)
+			ui.Watch(st.order.Get, func(order, _ ui.SortOrder) {
+				if order.Column == "" || (order.Column == g.SortKey && order.Descending != g.SortAsc) {
+					return
+				}
+				u.m.setSort(o.table, order.Column, order.Descending)
+				st.order.Set(ui.SortOrder{Column: g.SortKey, Descending: !g.SortAsc})
+			})
 		}
-		// 越界保护。注意是 `col >= len`：这里先前写成 `col < len(g.Cols)`，
-		// 于是**每一格都直接 return**，表头在、body 空 —— 就是那次「只有表头没有行」的唯一原因。
-		if row < 0 || row >= len(rows) || col < 0 || col >= len(g.Cols) {
-			return
+		if o.onDouble != nil {
+			tb.OnActivate(func(row present.Row) { o.onDouble(g.KeyOf(row)); u.requestRefresh() })
 		}
-		u.cellsPainted++
-		cell := u.drawCell(c, g, rows[row], g.Cols[col], col)
-		// 双击一行的信号只能从**格子**问（rowclick.go：`RowDoubleClicked` 在行构建期报告，
-		// 且要 pointer 正.hovered 在这个格上）；故意不用 `Clicked()` —— 那会把「选中这一行」
-		// 从 ListState 抢走，选择就不再走我们的 selectRow。17 个格子里只有被悬停的那个为真，
-		// 所以每行恰好一次。
-		if o.onDouble != nil && cell.RowDoubleClicked() {
-			o.onDouble(g.KeyOf(rows[row]))
-		}
-	})
-	el.Grow(1)
-	// 渲染自证（前 3 帧 + 每 30 帧一次）：**旧口的 rowCount 用的是「渲染出来的行数」**，
-	// 状态条与「模型有行但表格 0 行」那条哨兵依赖它（前端功能清单 §2.2）。
-	// MyGo 里等价的信号就是 ListState.Visible()：它同时暴露虚拟滚动有没有生效
-	// （不生效时 first..last 会等于整个 0..n-1）。
-	if first, last := st.ls.Visible(); u.frames <= 3 || u.frames%60 == 0 || last < first {
-		log.Printf("渲染自证：帧=%d 页=%s 表=%s 模型行=%d 可见行=%d..%d 本帧格子=%d 表头列=%d",
-			u.frames, u.m.tabsOn[u.m.tab], o.table, len(rows), first, last, u.cellsPainted, len(cols))
-	}
-	// 哨兵：**有行却一格没画**是最难从界面上看出来的失败（表头照常画，body 是空的），
-	// 上面那个越界写反就是这么躲过肉眼半天的。这条必须响。
-	if u.cellsPainted == 0 {
-		log.Printf("渲染自证：表=%s 模型有 %d 行，但本帧 cell 回调没产出任何格子 —— 适配器空转", o.table, len(rows))
-	}
-	u.cellsPainted = 0
-
-	// 点列头：MyGo 写回 Sort，我们按自己的口径落到 Grid（含首次点击方向翻转）。
-	if st.sortO.Column != "" &&
-		(st.sortO.Column != g.SortKey || st.sortO.Descending == g.SortAsc) {
-		u.m.setSort(o.table, st.sortO.Column, st.sortO.Descending)
-	}
-	// 点行：下标 → 主键 → selectRow（详情句与右侧图表都跟着它走）。
-	if st.lastSel >= 0 && st.lastSel < len(rows) {
-		if k := g.KeyOf(rows[st.lastSel]); k != g.SelKey() {
-			u.m.selectRow(k)
-		}
-	}
+	}, func() { u.note(orDash(o.empty)) })
 }
 
-// drawCell 一格。present 给的是「显示意图」（文本/class/title/mark/empty），这里只翻译成 widget。
-// 返回值是这一格的**根元素**（可能是盒子也可能是文本），调用方要拿它问 RowDoubleClicked。
-func (u *uiRuntime) drawCell(c *ui.Context, g *present.Grid, row present.Row, col present.Col, colIdx int) ui.Element {
+func (u *uiRuntime) drawCell(g *present.Grid, row present.Row, col present.Col, colIdx int) ui.Element {
 	cell := g.Cell(col, row)
+
 	if cell.Empty {
 		// 空格子也要有个可命中的元素，否则这一格问不到行的双击（MyGo 的行信号挂在被悬停的节点上）。
-		return ui.Box(c).Fill()
+		return ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill))
 	}
-	color := colorOfClass(cell.Class, c)
+	color := colorOfClass(cell.Class)
 	mono := isMono(cell.Class)
 
 	if cell.Mark != "" {
-		box := ui.Box(c).Padding(1, 3).Radius(3).Background(badgeOf(cell.Mark, c))
-		box.Children(func() { u.cellText(c, cell, color, mono) })
+
+		box := ui.Box().Style(style.Padding(1, 3), style.Radius(3), style.Background(badgeOf(cell.Mark)))
+		box.Children(func() { u.cellText(cell, color, mono) })
 		return box
 	}
 	if col.Sem == "heat" {
@@ -139,15 +116,17 @@ func (u *uiRuntime) drawCell(c *ui.Context, g *present.Grid, row present.Row, co
 		// 只包数字、不铺整格 —— 这是右对齐的数字列，铺满会把相邻的「5日%/20日%」糊成一片。
 		// 字色**故意不用** up/down：红字压红底（绿字压绿底）在深色背景上读不出来，
 		// 方向由「色块颜色 + 值上的正负号」两件事一起说，二者互为核对。
-		return u.cellText(c, cell, c.Theme().Text, mono).Padding(0, 3).Radius(2).Background(heatOf(row[col.Key]))
+
+		return u.cellText(cell, style.Palette.Text, mono).Style(style.Padding(0, 3), style.Radius(2), style.Background(heatOf(row[col.Key])))
 	}
-	return u.cellText(c, cell, color, mono)
+	return u.cellText(cell, color, mono)
 }
 
-func (u *uiRuntime) cellText(c *ui.Context, cell present.Cell, color ui.Color, mono bool) ui.Element {
-	txt := ui.Text(c, cell.Text).SingleLine().TextColor(color)
+func (u *uiRuntime) cellText(cell present.Cell, color style.Color, mono bool) ui.Element {
+	txt := ui.Text(cell.Text).Style(style.SingleLine(true), style.TextColor(color))
 	if mono {
-		txt.Font(monoFont)
+
+		txt.Style(style.Font(monoFont))
 	}
 	if cell.Title != "" {
 		// 长文本（概念/风格/理由）在表格里被省略，全文挂 tooltip —— 与 Wails 口的 title 同源。
@@ -188,20 +167,20 @@ func mygoWidth(px float32, col present.Col) float32 {
 	return px
 }
 
-func alignOf(col present.Col) ui.Align {
+func alignOf(col present.Col) style.Alignment {
 	if col.Num {
-		return ui.End
+		return style.End
 	}
 	switch col.Align {
 	case "center":
-		return ui.Center
+		return style.Center
 	case "right":
-		return ui.End
+		return style.End
 	}
-	return ui.Start
+	return style.Start
 }
 
 // note 页面上的「为什么是空的」提示行。界面上必须能看到原因，否则现场只能靠猜。
-func (u *uiRuntime) note(c *ui.Context, text string) {
-	ui.Text(c, text).TextColor(c.Theme().TextMuted).Padding(10, 8)
+func (u *uiRuntime) note(text string) {
+	ui.Text(text).Style(style.TextColor(style.Palette.TextMuted), style.Padding(10, 8))
 }

@@ -8,22 +8,8 @@ package uiapp
 // （映射、MA/VWAP、量能刻度、命中下标、空态句子、格式化 —— 那份有 headless 测试），
 // 这个文件只干两件事：按算好的坐标画、把指针位置喂给命中判定。
 //
-// 核对过的 MyGo v0.10.0 事实（都在 vendor 源码里，file:line）：
-//   - Painter.Line 只画水平/垂直线，两点都不同时就会画成包围盒较长的那条边
-//     （vendor/github.com/egoist/mygo/ui/paint.go:1763-1778）→ 斜线一律走 StrokePolyline
-//     （ui/polyline.go:9-19：GPU 上逐段画成圆角矩形，专给「每帧都变的折线」；
-//     NaN 点会**断开**折线 —— MA 前 n-1 个空窗口正好靠它断线）；
-//   - Element.PointerPosition 必须在 **build 期**读：返回「相对元素盒子的局部坐标」+ 是否在元素上，
-//     并给元素打上 flagTrackPointer（ui/api_gen.go:6992-7004、ui/input.go:1953-1967）。
-//     打了这个标记的元素，指针在它上面移动（input.go:497-503）以及进/出它（hoverNeeds，
-//     input.go:273-298：元素在 old 或 chain 里就 build=true）都会要一帧
-//     → 十字光标不需要 AnimationFrameRate(30) 那种白工的定时重绘，也不需要自己起定时器；
-//   - Draw 拿到的 r 是**窗口坐标**（ui/paint.go:366 `box := Rect{e.x, e.y, e.w, e.h}`），
-//     PointerPosition 给的是**局部坐标** → 两者相差 r.X/r.Y，下面换算过一次
-//     （sidePanel 这条路上没有任何 Transform；若将来给图表套 ui.Transform 的祖先，这里要反算）。
-//
-// 还没做/故意不做的，写在各处注释里，汇总在移植报告：涨跌停线（缺 prev_close/涨跌停字段，
-// 按 10% 猜会把指数和 20% 板块画错）、分时成交额均价线（缺每分钟成交额）。
+// OnPointerMove 给出局部坐标，命中测试时叠加 Draw 的窗口偏移。
+// 折线和均线通过 StrokePolyline 绘制，NaN 表示尚无均线值。
 
 import (
 	"fmt"
@@ -31,6 +17,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -50,30 +37,34 @@ var (
 // readoutLine 读数框/图例里的一段（文字 + 颜色）。
 type readoutLine struct {
 	Text string
-	Col  ui.Color
+	Col  style.Color
 }
 
-// drawMinute 分时图。高度固定 230（与旧口那两张图的比例一致），宽度跟着侧栏走。
-//
-// 十字光标为什么这么接：PointerPosition 要在 build 期读（见文件头），读到的局部坐标
-// 用闭包带进 Draw —— 这样「命中判定」和「画」用的是同一帧的同一个指针位置，
-// 不需要往 Model 里塞 hover 状态，也就不需要新的输入字段。
-func (u *uiRuntime) drawMinute(c *ui.Context) {
-	// Fill()：分时现在住在 SplitVerticalPercent 的一块 pane 里（view.go::sidePanel），
-	// pane 是 `ui.Box`（一列），不 Fill 就只按内容高 → 上下占比拖了也没用。
-	// 旧口是 `.chartbox{flex:1 1 50%}`（style.css:121）：两张图本来就各占一半。
-	// 先前这边写死 `Height(230)` + 剩余，比例其实跟着窗口高度飘（窗口一矮就不像 1:1），
-	// 现在改成「默认 1:1、能拖」。
-	box := ui.Box(c).Fill()
-	px, py, over := box.PointerPosition()
-	box.Draw(func(p *ui.Painter, r ui.Rect) { u.paintMinute(p, r, px, py, over) })
+// 指针和图表数据的变化只重绘画布，离开画布后清空十字线。
+func trackChart(box ui.Element, paint func(*ui.Painter, ui.Rect, float32, float32, bool)) {
+	var x, y float32
+	var over bool
+	box.OnPointerMove(func(px, py float32) { x, y, over = px, py, true; box.Repaint() })
+	box.OnHover(func(in bool) {
+		if !in && over {
+			over = false
+			box.Repaint()
+		}
+	})
+	box.Draw(func(p *ui.Painter, r ui.Rect) { paint(p, r, x, y, over) })
 }
 
-// drawKline 日K 图（下半块，同样是 pane 里 Fill；占比由 chartPct 决定）。
-func (u *uiRuntime) drawKline(c *ui.Context) {
-	box := ui.Box(c).Fill()
-	px, py, over := box.PointerPosition()
-	box.Draw(func(p *ui.Painter, r ui.Rect) { u.paintKline(p, r, px, py, over) })
+func (u *uiRuntime) chartBox(paint func(*ui.Painter, ui.Rect, float32, float32, bool)) {
+	box := ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill))
+	trackChart(box, paint)
+	ui.Effect(func() { u.m.changed.chart.Get(); box.Repaint() })
+}
+
+func (u *uiRuntime) drawMinute() { u.chartBox(u.paintMinute) }
+func (u *uiRuntime) drawKline()  { u.chartBox(u.paintKline) }
+
+func chartText(p *ui.Painter, x, y float32, text string, size float32, color style.Color) {
+	p.Text(p.ShapeText(text, style.FontSize(size), 0), x, y, color)
 }
 
 // logRenderPath 第一帧把渲染路径钉进日志：GPU(D3D11，含 WARP) 还是 CPU raster。
@@ -106,15 +97,22 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	p.Fill(r, chBG, 4)
 
 	res := u.m.minute
-	s := parseMinuteSeries(res)
+	plot := u.m.minutePlot
+	if plot == nil {
+		plot = prepareMinute(res)
+		u.m.minutePlot = plot
+	}
+	s := plot.series
 	capTitle, capAxis := u.minuteCaptions()
-	if capTitle {
-		p.Text(r.X+8, r.Y+4, "当日分时 · "+resTag(res), 11, ColDim)
+	if u.m.minuteStale {
+		chartText(p, r.X+8, r.Y+4, "分时刷新失败，保留上次数据 · "+resTag(res), 11, ColWarn)
+	} else if capTitle {
+		chartText(p, r.X+8, r.Y+4, "当日分时 · "+resTag(res), 11, ColDim)
 	}
 
 	// 空态：必须说清「为什么是空的」（没选中行 / 站点不给分时 / err 的内容），不留白当谜。
 	if len(s.P) < 2 {
-		p.Text(r.X+8, r.Y+26, minuteEmptyMsg(res, s), 11, ColWarn)
+		chartText(p, r.X+8, r.Y+26, minuteEmptyMsg(res, s), 11, ColWarn)
 		return
 	}
 
@@ -123,7 +121,7 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	// 反正两条刻度各占一边，不会互相挤。
 	lay := layoutChart(r, 44, 54, 20, 18, 0, 0.16)
 	if lay.TooSmall {
-		p.Text(r.X+8, r.Y+26, fmt.Sprintf("绘图区只剩 %d×%d DIP，画不出分时（把窗口或侧栏拉大）",
+		chartText(p, r.X+8, r.Y+26, fmt.Sprintf("绘图区只剩 %d×%d DIP，画不出分时（把窗口或侧栏拉大）",
 			int(lay.Plot.W), int(lay.Plot.H)), 11, ColWarn)
 		return
 	}
@@ -134,7 +132,7 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 
 	// x：**连续竞价 240 分钟的固定栅格**，午休不占位（口径见 chart_paint.go 那一段）。
 	// 这一步同时解决两件事：盘中轴不跟着点数伸缩；11:29→13:01 之间不会出现半屏空档。
-	fracs, guessed := minuteFracsOf(s.T)
+	fracs, guessed := plot.fracs, plot.guessed
 	xs := make([]float32, n)
 	for i := range xs {
 		xs[i] = minuteFracX(fracs[i], x0, w)
@@ -144,7 +142,7 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	// 没有昨收就退到点的 min/max，并把「退化了」写在图上，不假装还是那条 0 轴。
 	lo, hi, ok := extentOf(s.P)
 	if !ok {
-		p.Text(r.X+8, r.Y+26, "分时点的价格全不可用（p 不是数）", 11, ColWarn)
+		chartText(p, r.X+8, r.Y+26, "分时点的价格全不可用（p 不是数）", 11, ColWarn)
 		return
 	}
 	base, baseLbl := s.Prev, "昨收"
@@ -190,10 +188,10 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	for _, tv := range minuteTicks(base, lo, hi) {
 		y := scaleY(tv, lo, hi, y0, h)
 		p.Line(x0, y, x0+w, y, 1, chGrid)
-		p.Text(x0+w+5, y-6, chartPrice(tv), 10, ColDim)
+		chartText(p, x0+w+5, y-6, chartPrice(tv), 10, ColDim)
 		if symmetric {
 			lbl := chartPct(pctOf(tv, base))
-			p.Text(x0-4-u.textW(p, lbl, 10), y-6, lbl, 10, ColDim)
+			chartText(p, x0-4-u.textW(p, lbl, 10), y-6, lbl, 10, ColDim)
 		}
 	}
 	// 纵向网格 + 时间刻度：**按固定栅格画**，与有没有点无关（10:30 那一格在开盘后也一直在那）。
@@ -203,9 +201,9 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	if s.Prev > 0 {
 		zy := scaleY(s.Prev, lo, hi, y0, h)
 		p.StrokePath((&ui.Path{}).MoveTo(x0, zy).LineTo(x0+w, zy).Dash(0, 5, 4), 1, ColDim)
-		p.Text(x0+3, zy-12, "昨收 "+chartPrice(s.Prev), 10, ColDim)
+		chartText(p, x0+3, zy-12, "昨收 "+chartPrice(s.Prev), 10, ColDim)
 	} else {
-		p.Text(x0+3, y0+1, "昨收未知（分时未带 prev）：下面的涨跌幅按首点算", 10, ColWarn)
+		chartText(p, x0+3, y0+1, "昨收未知（分时未带 prev）：下面的涨跌幅按首点算", 10, ColWarn)
 	}
 
 	// 量能（下带）。用 p.Line 画竖条：Line 只画水平/垂直，但宽度就是槽宽，
@@ -231,7 +229,7 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	}
 
 	// 面积 + 分时折线 + 均价线，一起裁在价格区里（裁了就不会盖到量能带和刻度上）。
-	avg := vwapOf(s.P, s.V)
+	avg := plot.avg
 	avgLine := make([][2]float32, n)
 	for i, v := range avg {
 		avgLine[i] = [2]float32{xs[i], scaleY(v, lo, hi, y0, h)}
@@ -271,7 +269,7 @@ func (u *uiRuntime) paintMinute(p *ui.Painter, r ui.Rect, px, py float32, over b
 	if !over {
 		return
 	}
-	wx, wy := r.X+px, r.Y+py // PointerPosition 是局部坐标，Draw 的 r 是窗口坐标（见文件头）
+	wx, wy := r.X+px, r.Y+py // OnPointerMove 是局部坐标，Draw 的 r 是窗口坐标（见文件头）
 	i, ok := hitMinute(lay, wx, wy, fracs)
 	if !ok {
 		return
@@ -314,11 +312,11 @@ func (u *uiRuntime) minuteAxisGrid(p *ui.Painter, lay chartLayout) {
 		tw := u.textW(p, lbl, 10)
 		switch {
 		case k == 0: // 首格左对齐，别把 09:30 写出绘图区外
-			p.Text(x, bottom+3, lbl, 10, ColDim)
+			chartText(p, x, bottom+3, lbl, 10, ColDim)
 		case k == len(minuteTickLabels)-1: // 末格右对齐，15:00 才不会溢出
-			p.Text(right-tw, bottom+3, lbl, 10, ColDim)
+			chartText(p, right-tw, bottom+3, lbl, 10, ColDim)
 		default:
-			p.Text(clampF(x-tw/2, lay.Plot.X, right-tw), bottom+3, lbl, 10, ColDim)
+			chartText(p, clampF(x-tw/2, lay.Plot.X, right-tw), bottom+3, lbl, 10, ColDim)
 		}
 	}
 }
@@ -330,17 +328,26 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 	p.Fill(r, chBG, 4)
 
 	res := u.m.kline
-	b := parseBarSeries(res)
+	plot := u.m.dayPlot
+	if plot == nil {
+		plot = prepareDay(res)
+		u.m.dayPlot = plot
+	}
+	b := plot.series
 	n := len(b.C)
-	p.Text(r.X+8, r.Y+4, fmt.Sprintf("日K（%d 根）· %s", n, resTag(res)), 11, ColDim)
+	if u.m.dayStale {
+		chartText(p, r.X+8, r.Y+4, "日K 刷新失败，保留上次数据", 11, ColWarn)
+	} else {
+		chartText(p, r.X+8, r.Y+4, fmt.Sprintf("日K（%d 根）· %s", n, resTag(res)), 11, ColDim)
+	}
 	if n < 2 {
-		p.Text(r.X+8, r.Y+26, klineEmptyMsg(res, b, u.m.chartSkip), 11, ColWarn)
+		chartText(p, r.X+8, r.Y+26, klineEmptyMsg(res, b, u.m.chartSkip), 11, ColWarn)
 		return
 	}
 
 	lay := layoutChart(r, 8, 54, 20, 18, 0, 0.18)
 	if lay.TooSmall {
-		p.Text(r.X+8, r.Y+26, fmt.Sprintf("绘图区只剩 %d×%d DIP，画不出日K（把窗口或侧栏拉大）",
+		chartText(p, r.X+8, r.Y+26, fmt.Sprintf("绘图区只剩 %d×%d DIP，画不出日K（把窗口或侧栏拉大）",
 			int(lay.Plot.W), int(lay.Plot.H)), 11, ColWarn)
 		return
 	}
@@ -348,10 +355,10 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 	y0, h := lay.Price.Y, lay.Price.H
 	step, body := bandStep(n, w, 0.62)
 
-	ma5, ma10, ma20 := maOf(b.C, 5), maOf(b.C, 10), maOf(b.C, 20)
+	ma5, ma10, ma20 := plot.ma5, plot.ma10, plot.ma20
 	lo, hi, ok := extentOf(b.H, b.L, ma5, ma10, ma20)
 	if !ok {
-		p.Text(r.X+8, r.Y+26, "日K 的高低区间全不可用（h/l 不是数）", 11, ColWarn)
+		chartText(p, r.X+8, r.Y+26, "日K 的高低区间全不可用（h/l 不是数）", 11, ColWarn)
 		return
 	}
 	lo, hi = padSpan(lo, hi)
@@ -359,7 +366,7 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 	for _, t := range niceTicks(lo, hi, 4) {
 		y := scaleY(t, lo, hi, y0, h)
 		p.Line(x0, y, x0+w, y, 1, chGrid)
-		p.Text(x0+w+5, y-6, chartPrice(t), 10, ColDim)
+		chartText(p, x0+w+5, y-6, chartPrice(t), 10, ColDim)
 	}
 	bottom := lay.Plot.Y + lay.Plot.H
 	for _, i := range evenIdx(n, 4) {
@@ -370,7 +377,7 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 		p.Line(x, y0, x, bottom, 1, chGrid)
 		lbl := chartDayShort(b.D[i])
 		tw := u.textW(p, lbl, 10)
-		p.Text(clampF(x-tw/2, x0, x0+w-tw), bottom+3, lbl, 10, ColDim)
+		chartText(p, clampF(x-tw/2, x0, x0+w-tw), bottom+3, lbl, 10, ColDim)
 	}
 
 	// 昨收基准：站点没给 prev，就按「最后一根的前一根收盘」推（prevFromBars），并写出来。
@@ -378,9 +385,9 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 	if havePrev {
 		zy := scaleY(prev, lo, hi, y0, h)
 		p.StrokePath((&ui.Path{}).MoveTo(x0, zy).LineTo(x0+w, zy).Dash(0, 5, 4), 1, ColDim)
-		p.Text(x0+3, zy-12, "昨收 "+chartPrice(prev), 10, ColDim)
+		chartText(p, x0+3, zy-12, "昨收 "+chartPrice(prev), 10, ColDim)
 	} else {
-		p.Text(x0+3, y0+1, "昨收未知（不足两根可用日K）", 10, ColWarn)
+		chartText(p, x0+3, y0+1, "昨收未知（不足两根可用日K）", 10, ColWarn)
 	}
 	// 涨跌停线**故意不画**：结果里没有 prev_close/涨跌停价，按 10% 猜会把指数、ST、
 	// 科创板/创业板（20%）画错。缺的字段写进移植报告，不是「TODO 忘了」。
@@ -419,7 +426,7 @@ func (u *uiRuntime) paintKline(p *ui.Painter, r ui.Rect, px, py float32, over bo
 	// （polyline.go:20-21、36-40），正好画成「MA20 从第 20 根才开始」。
 	for _, m := range []struct {
 		v   []float64
-		col ui.Color
+		col style.Color
 	}{
 		{ma5, chMA5}, {ma10, chMA10}, {ma20, chMA20},
 	} {
@@ -498,20 +505,19 @@ func padSpan(lo, hi float64) (float64, float64) {
 // 轴的口径改了之后看的人第一反应是「怎么跟我以前看的不一样」，把它写在图上比写在文档里有用。
 func (u *uiRuntime) volCaption(p *ui.Painter, lay chartLayout, dropped int, axisNote string) {
 	y := lay.Price.Y + lay.Price.H + 2
-	p.Text(lay.Plot.X, y, "量（手）", 10, ColDim)
+	chartText(p, lay.Plot.X, y, "量（手）", 10, ColDim)
 	if nt := droppedNote(dropped); nt != "" {
-		p.Text(lay.Plot.X+u.textW(p, "量（手）", 10)+8, y, nt, 10, ColWarn)
+		chartText(p, lay.Plot.X+u.textW(p, "量（手）", 10)+8, y, nt, 10, ColWarn)
 	}
 	if axisNote != "" {
 		u.drawRightText(p, lay.Plot.X+lay.Plot.W, y, 10, axisNote, ColDim)
 	}
 }
 
-// textW 文字宽度：优先 Painter.MeasureText（ui/richtext.go:332-337，源码核对过）。
-// 万一在 Draw 期给出 0（这条**未验证**：文档只写它是 Painter 方法，没写 Draw 期的取文本引擎行为），
-// 退回 estTextWidth 的粗估，读数框不会缩成一团。
+// textW 使用和绘制相同的字形布局测量标签。
 func (u *uiRuntime) textW(p *ui.Painter, s string, size float32) float32 {
-	if w, _ := p.MeasureText(0, ui.Span{Text: s, Size: size}); w > 0 {
+
+	if w := p.ShapeText(s, style.FontSize(size), 0).Width; w > 0 {
 		return w
 	}
 	return estTextWidth(s, size)
@@ -524,7 +530,7 @@ func (u *uiRuntime) drawSegsRight(p *ui.Painter, rightX, y, size float32, segs [
 	for i := len(segs) - 1; i >= 0; i-- {
 		w := u.textW(p, segs[i].Text, size)
 		x -= w
-		p.Text(x, y, segs[i].Text, size, segs[i].Col)
+		chartText(p, x, y, segs[i].Text, size, segs[i].Col)
 	}
 	return x
 }
@@ -532,7 +538,7 @@ func (u *uiRuntime) drawSegsRight(p *ui.Painter, rightX, y, size float32, segs [
 // drawCrosshair 十字光标：两条虚线 + 落在数据上的小圆点。
 // 虚线走 Path.Dash（ui/path.go:162），**不用** Painter.StrokeDashed —— 它画的是矩形边框的虚线
 // （paint.go:1702-1716），拿 H=0 的退化矩形当直线这件事在 API 清单里标的是「未验证」，不赌。
-func (u *uiRuntime) drawCrosshair(p *ui.Painter, lay chartLayout, x, y, markX, markY float32, col ui.Color) {
+func (u *uiRuntime) drawCrosshair(p *ui.Painter, lay chartLayout, x, y, markX, markY float32, col style.Color) {
 	top, bot := lay.Price.Y, lay.Plot.Y+lay.Plot.H
 	p.StrokePath((&ui.Path{}).MoveTo(x, top).LineTo(x, bot).Dash(0, 3, 3), 1, ColInfo)
 	if y >= lay.Price.Y && y <= lay.Price.Y+lay.Price.H {
@@ -542,7 +548,7 @@ func (u *uiRuntime) drawCrosshair(p *ui.Painter, lay chartLayout, x, y, markX, m
 }
 
 // drawDot 小圆点（Path.Circle + FillPath：ui/path.go:284、ui/path.go:1006）。
-func (u *uiRuntime) drawDot(p *ui.Painter, x, y, rad float32, col ui.Color) {
+func (u *uiRuntime) drawDot(p *ui.Painter, x, y, rad float32, col style.Color) {
 	var pa ui.Path
 	pa.Circle(x, y, rad)
 	p.FillPath(&pa, col)
@@ -551,13 +557,13 @@ func (u *uiRuntime) drawDot(p *ui.Painter, x, y, rad float32, col ui.Color) {
 // drawTag 坐标轴上的小标签（十字光标跟着走的那两颗）。
 // 参数顺序按「先坐标、再文字、再字号色」写，与 Painter.Text(x,y,s,size,color) 一致
 // （ui/paint.go:1781）—— 上一版这里把 x,y,s 挤在同一个分组里，调用处就全错位了。
-func (u *uiRuntime) drawTag(p *ui.Painter, x, y float32, s string, size float32, fg ui.Color) {
+func (u *uiRuntime) drawTag(p *ui.Painter, x, y float32, s string, size float32, fg style.Color) {
 	if s == "" {
 		return
 	}
 	w := u.textW(p, s, size)
 	p.Fill(ui.Rect{X: x, Y: y, W: w + 6, H: size + 5}, chTagBg, 2)
-	p.Text(x+3, y+2, s, size, fg)
+	chartText(p, x+3, y+2, s, size, fg)
 }
 
 // drawReadout 悬停读数框：底色 + 若干行文字。框钉在绘图区左上角而不是跟着指针跑 ——
@@ -576,7 +582,7 @@ func (u *uiRuntime) drawReadout(p *ui.Painter, x, y, size float32, lines []reado
 	h := float32(len(lines))*lineH + 6
 	p.Fill(ui.Rect{X: x, Y: y, W: w + 10, H: h}, chTagBg, 3)
 	for i, l := range lines {
-		p.Text(x+5, y+3+float32(i)*lineH, l.Text, size, l.Col)
+		chartText(p, x+5, y+3+float32(i)*lineH, l.Text, size, l.Col)
 	}
 }
 

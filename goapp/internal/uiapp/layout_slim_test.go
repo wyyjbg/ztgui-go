@@ -16,15 +16,16 @@ import (
 
 	"dingpan/internal/present"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // TestTopRowIsFilterAndExportOnly 首行只有：标题两个 text、「过滤」标签 + 一个输入框、一个「导出 CSV」按钮。
 func TestTopRowIsFilterAndExportOnly(t *testing.T) {
 	u := &uiRuntime{m: newModel(nil, nil)}
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Children(func() { u.brandBar(c) })
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { u.brandBar() })
 	}, 1200, 60)
 	tt.Frame()
 

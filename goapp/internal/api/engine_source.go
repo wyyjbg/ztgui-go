@@ -2,12 +2,10 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,30 +31,44 @@ type EngineSource struct {
 	opts engine.Options
 	App  *App // 回指：日志要进前端的日志页
 
-	mu        sync.Mutex
-	eng       *engine.Engine
-	cli       *tdx.Client
-	data      atomic.Pointer[blocks.Data] // 板块宇宙；跨日会换（见 maybeUniverse），读一律走 universe()
-	running   bool
-	mode      string
-	status    map[string]any
-	sig       map[string]string
-	eventSeen int
-	round     uint64
-	cands     []engine.CodeMkt // 候选闸门后的盯盘清单（全市场扫描的产物）
-	candTS    time.Time        // 上一次**扫成**的时刻（只有覆盖够才算，见 candSweepOK；0 = 当天还没有一份完整行情）
-	candTry   time.Time        // 上一次**尝试**扫的时刻（扫败也要记，免得每轮猛扫全市场）
-	candFails int              // 连续几拍没扫成（只用于日志与排障）
-	closed    bool
+	lifecycle      sync.Mutex
+	cancel         context.CancelFunc
+	workers        sync.WaitGroup
+	market         *marketSnapshot // 由扫描线程生成，mu 只保护指针交换
+	chartMu        sync.Mutex
+	chart          *engine.Engine
+	chartOwner     *engine.Engine
+	mu             sync.Mutex
+	eng            *engine.Engine
+	cli            *tdx.Client
+	data           atomic.Pointer[blocks.Data] // 板块宇宙；跨日会换（见 maybeUniverse），读一律走 universe()
+	running        bool
+	mode           string
+	status         map[string]any
+	sig            map[string]string
+	eventSeen      int
+	round          uint64
+	cands          []engine.CodeMkt // 候选闸门后的盯盘清单（全市场扫描的产物）
+	candTS         time.Time        // 上一次**扫成**的时刻（只有覆盖够才算，见 candSweepOK；0 = 当天还没有一份完整行情）
+	candTry        time.Time        // 上一次**尝试**扫的时刻（扫败也要记，免得每轮猛扫全市场）
+	candFails      int              // 连续几拍没扫成（只用于日志与排障）
+	paneMu         sync.Mutex       // 独立读连接的创建、重试与释放
+	paneSpare      *engine.TDXSource
+	paneOwner      *engine.Engine
+	paneRetryAt    time.Time
+	closed         bool
+	cycleComputeMu sync.Mutex
 	// 周期自动刷新：热度/阶段/温度/晋级四个页签全靠 cycle:snapshot。
 	// 以前只有前端点「重算周期」才算一次 → 打开界面这几页一直是空的。
 	lastCycleAt time.Time
 	cycleBusy   bool
 	// 最近一份算好的快照（相位/辨识度/温度三页共用）。界面是按页签取快照的，
 	// 三个页签来回切就是同一份数据取三遍；60 秒内直接复用（见 cycleSnapshotMemoTTL）。
-	lastCycleOut   map[string]any
-	lastCycleOutAt time.Time
-	lastCycleIdent bool // 这份里辨识度算过没有（开屏那趟没有行情行，不能拿去复用）
+	lastCycleOut      map[string]any
+	lastCycleOutAt    time.Time
+	lastCycleDays     int
+	lastCycleStrength float64
+	lastCycleIdent    bool // 这份里辨识度算过没有（开屏那趟没有行情行，不能拿去复用）
 	// 880003 平均股价：以前**每趟快照都打一次站点**（收盘后内容完全相同）。
 	// 这份进程内 memo 按「日期+count」键，收盘后/复盘日期永久、盘中 300 秒（cycle_wire.go::AvgBars）。
 	avgMemo    []map[string]any
@@ -429,6 +441,14 @@ func (s *EngineSource) boot() error {
 			return err
 		}
 		cli = c
+		defer func() {
+			s.mu.Lock()
+			installed := s.cli == c
+			s.mu.Unlock()
+			if !installed {
+				_ = c.Close()
+			}
+		}()
 	}
 
 	// 板块宇宙（概念/风格成分、行业、板块全名）：**一律在线**（口径见 loadBlockData）。
@@ -506,7 +526,9 @@ func (s *EngineSource) boot() error {
 			last := cal[len(cal)-1]
 			if last > 0 && last < today {
 				nd := strconv.Itoa(last)
+				s.mu.Lock()
 				s.opts.Date = nd
+				s.mu.Unlock()
 				eng.Opts.Date = nd
 				s.logf("今天 %d 不是交易日：已按最近交易日 %s 显示（分时/首封/连板/缓存都以它为准）", today, nd)
 			}
@@ -539,10 +561,18 @@ func (s *EngineSource) boot() error {
 	// 名称已在上面同步取好（0x0450，两市串行，实测 ~1.1s）：放后台 goroutine 会让首轮的名字
 	// 是空的或行业名。
 	s.mu.Lock()
+	oldEngine := s.eng
 	s.cli = cli
 	s.data.Store(data)
 	s.eng = eng
+	s.eventSeen = 0
+	s.sig = make(map[string]string)
 	s.mu.Unlock()
+	if oldEngine != nil {
+		oldEngine.CancelPool()
+		oldEngine.WaitPool()
+	}
+	s.publishMarket(eng, eng.RowsForOutput())
 	s.logf("代码表 %d 只 A 股；名称表：0x0450 覆盖 %d 只、hy 兜底 %d 只；概念板块 %d 个（覆盖 %d 只股票）；风格板块 %d 个",
 		len(table), nameGot, hyFallback, len(data.Blocks["GN"]), len(data.Map["GN"]), len(data.Blocks["FG"]))
 	return nil
@@ -618,6 +648,9 @@ func (s *EngineSource) maybeUniverse() {
 		cli := s.cli
 		s.mu.Unlock()
 		if got := s.loadNamesCached(eng.Names, func() map[int]map[string]string {
+			if src, ok := eng.Src.(*engine.TDXSource); ok {
+				return fetchSecurityNames(src)
+			}
 			return fetchSecurityNames(cli)
 		}, namesCachePolicy{}); got.Rows > 0 {
 			s.logf("名称表换日重载：覆盖 %d 只（读盘=%v 落盘=%v）", got.Rows, got.FromDisk, got.Wrote)
@@ -671,15 +704,21 @@ func (b *blocksAdapter) BlocksOf(code string) engine.Blocks {
 
 // Start 启动盯盘循环。
 func (s *EngineSource) Start(ctx context.Context) error {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()
 		return nil
 	}
 	s.running = true
+	needBoot := s.eng == nil
 	s.mu.Unlock()
-	if s.eng == nil {
+	if needBoot {
 		if err := s.boot(); err != nil {
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
 			s.setStatus(map[string]any{"err": err.Error(), "running": false})
 			return err
 		}
@@ -693,7 +732,10 @@ func (s *EngineSource) Start(ctx context.Context) error {
 	s.mu.Lock()
 	eng := s.eng
 	s.mu.Unlock()
+	ctx, s.cancel = context.WithCancel(ctx)
 	if eng != nil {
+		eng.ResumePool()
+		s.publishMarket(eng, eng.RowsForOutput())
 		t0 := time.Now()
 		s.logf("启动预发布页签快照（不等第一轮）…")
 		s.runPanesSnapshots(eng)
@@ -702,30 +744,60 @@ func (s *EngineSource) Start(ctx context.Context) error {
 		// 还会把第一轮五档排在后面）——那一趟交给第一轮之后的 maybeCycle 照常跑。
 		// 开屏这一趟不算辨识度（此刻没有行情行，也不许为了它预跑一轮全市场五档）。
 		if s.cycleCacheWarm() {
-			s.cycleSnapshot(20, 0, true)
+			// 日K 已热时涨停池仍可能需要全市场扫描，不能挡住首轮行情。
+			s.maybeCycle()
 		} else {
 			s.logf("周期三页的开屏快照先跳过（板块日K 缓存没热）：第一轮跑完之后照常算")
 		}
 		s.logf("启动预发布完成：%v（分母来源见上一条「晋级率快照」）", time.Since(t0).Round(10*time.Millisecond))
 	}
-	go s.loop(ctx)
+	s.workers.Go(func() { s.loop(ctx) })
 	return nil
 }
 
 // Stop 停止循环（连接与缓存留着）。
 func (s *EngineSource) Stop() {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	if eng := s.engine(); eng != nil {
+		eng.CancelPool()
+	}
+	s.workers.Wait()
 	s.mu.Lock()
 	s.running = false
-	s.mode = "off"
+	if s.status != nil {
+		s.status["running"] = false
+	}
 	eng := s.eng
 	s.mu.Unlock()
 	if eng != nil {
+		eng.CancelPool()
+		eng.WaitPool()
 		eng.SaveAllCaches()
-		_ = eng.SaveState()
+		if err := eng.SaveState(); err != nil {
+			s.logf("保存行情状态失败：%v", err)
+		}
 	}
 }
 
-// SetMode full/zt/off。
+// 退出时关闭会话。StopScan 单独调用仍可继续启动。
+func (s *EngineSource) closeSource() {
+	s.paneMu.Lock()
+	s.closed = true
+	s.dropPaneSpare()
+	s.paneMu.Unlock()
+	if src, ok := s.src(); ok {
+		if c, ok := src.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	}
+	trend.DropFallbackConn()
+}
+
 func (s *EngineSource) SetMode(mode string) {
 	s.mu.Lock()
 	s.mode = mode
@@ -815,7 +887,7 @@ func keepTracked(r *engine.Row) bool {
 }
 
 func (s *EngineSource) loop(ctx context.Context) {
-	for {
+	for ctx.Err() == nil {
 		s.mu.Lock()
 		running := s.running
 		mode := s.mode
@@ -837,7 +909,10 @@ func (s *EngineSource) loop(ctx context.Context) {
 			continue
 		}
 		t0 := time.Now()
-		if err := s.doRound(mode); err != nil {
+		if err := s.scanRound(mode, t0); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.logf("本轮失败：%v", err)
 			s.setStatus(map[string]any{"err": err.Error()})
 			// 分级恢复（复盘 §7-E2）：先轻连，连着失败到位才升级整 boot。
@@ -845,23 +920,21 @@ func (s *EngineSource) loop(ctx context.Context) {
 			if e := s.handleNetFailure(err.Error()); e != nil {
 				s.logf("取数通道恢复失败：%v", e)
 			}
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 			continue
 		}
-		s.noteRoundOK()
-		s.advanceRound()
-		s.setStatus(map[string]any{
-			"running": true, "mode": mode, "scan_ms": time.Since(t0).Milliseconds(),
-			"round": s.round, "rows": len(s.Rows()), "site": s.site(),
-			"obs_time": time.Now().Format("15:04:05"), "date": s.opts.Date,
-			// 只增键（API.md §2「status 的键只增不改」）：现场一眼看出这一轮吃的是不是定盘那份。
-			"settled": s.settledNow(),
-			// 当日有没有过一次"覆盖到位"的候选全市场扫描。false = 表里的行数是残缺的
-			// （多半是那一拍撞上半死的会话），下一轮会重试 —— `--once` 靠它决定要不要再等一轮。
-			"cand_ok": s.daySwept(),
-		})
+		if ctx.Err() != nil {
+			return
+		}
 		s.maybeCycle()
 		s.maybeEM()
+		if ctx.Err() != nil {
+			return
+		}
 		s.maybeUniverse() // 跨日：板块宇宙跟着目标日走（扫尾清单 §1.3-9）
 		// 周期落盘（复盘 §7-E1）：必须在扫描 goroutine 里 —— Engine 非并发安全，
 		// 而这里读的正是它每轮在写的 barsDirty/staticDirty/tickSum。
@@ -880,8 +953,15 @@ func (s *EngineSource) loop(ctx context.Context) {
 // 两件事必须成对发生 —— 分开写就等于给 §7-D2 留后门（当年就是只加 s.round、
 // 没人加 Engine.RoundNo，于是「每 N 轮兜底重取日K」的保险丝从未跳过）。
 func (s *EngineSource) advanceRound() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.advanceRoundLocked()
+}
+func (s *EngineSource) advanceRoundLocked() {
 	s.round++
-	s.bumpRound()
+	if s.eng != nil {
+		s.eng.RoundNo = int(s.round)
+	}
 }
 
 // bumpRound 把引擎的轮次对齐到本源的轮次（复盘 §7-D2）。
@@ -976,7 +1056,7 @@ func (s *EngineSource) maybeCycle() {
 	early := s.round < 1 // 开屏那一趟：别为了辨识度去预跑一轮全市场五档
 	s.cycleBusy = true
 	s.mu.Unlock()
-	go func() {
+	s.workers.Go(func() {
 		defer func() {
 			if r := recover(); r != nil {
 				s.logf("周期计算 panic：%v", r)
@@ -987,11 +1067,16 @@ func (s *EngineSource) maybeCycle() {
 			s.mu.Unlock()
 		}()
 		s.cycleSnapshot(20, 0, early)
-	}()
+	})
 }
 
 // doRound 一轮：取数 → 判定 → 连板 → 精确定位 → 推增量。
 func (s *EngineSource) doRound(mode string) error {
+	return s.scanRound(mode, time.Time{})
+}
+
+// 离线预热使用零时间，只有轮询任务推进正式轮次。
+func (s *EngineSource) scanRound(mode string, started time.Time) error {
 	s.mu.Lock()
 	eng, cli := s.eng, s.cli
 	s.mu.Unlock()
@@ -1299,25 +1384,33 @@ func (s *EngineSource) doRound(mode string) error {
 	}
 	rows = eng.RowsForOutput() // 逐笔回填首封后重排（时间列已在 apply_precise 里归一）
 
-	// 事件流：只推新增的
+	s.runPanesSnapshots(eng)
+	var patch map[string]any
+	if !started.IsZero() {
+		s.noteRoundOK()
+		patch = map[string]any{
+			"running": true, "mode": mode, "scan_ms": time.Since(started).Milliseconds(),
+			"rows": len(rows), "site": s.site(), "obs_time": time.Now().Format("15:04:05"),
+			"date": s.effectiveDate(), "settled": s.settledNow(), "cand_ok": s.daySwept(),
+		}
+	}
+	snap := s.installMarket(eng, rows, patch)
+	// 订阅者收到告警时，已能读取产生该告警的行情。
+
 	if len(eng.Events) > s.eventSeen {
 		for _, ev := range eng.Events[s.eventSeen:] {
 			if s.cfg.Emit != nil {
-				s.cfg.Emit("alert:seal", ev)
+				s.cfg.Emit("alert:seal", eventFields(ev))
 			}
 		}
 		s.eventSeen = len(eng.Events)
 	}
-	s.pushDelta(rows)
+	s.pushDelta(snap.typed)
 	if s.cfg.Emit != nil && !settledRound {
 		// 定盘轮**不发** `pool:meta`：这一轮一个站点请求都没发，把上一轮的批数/耗时再推一遍
 		// 等于让界面显示一份假的"刚刚扫过"（2026-12-01 扫尾 §1.3-1 的收尾问答）。
 		s.cfg.Emit("pool:meta", meta)
 	}
-	// 三个页签（晋级率 / 板块热度三档 / 板块走势）的**每轮快照**：与 Python 的
-	// `Engine.publish()`（zt_gui.py:289-317 里 promo/curve/hot_c/hot_s 都是每轮算好再推）同构。
-	// 绑定只读这份快照，绝不与扫描循环并发改 Engine（Engine 非并发安全，见 panes_snapshot.go）。
-	s.runPanesSnapshots(eng)
 	return nil
 }
 
@@ -1334,7 +1427,7 @@ func (s *EngineSource) pushDelta(rows []*engine.Row) {
 		sig := rowSig(r)
 		seen[r.Code] = true
 		if s.sig[r.Code] != sig {
-			changed = append(changed, r)
+			changed = append(changed, cloneRow(r))
 			s.sig[r.Code] = sig
 		}
 	}
@@ -1367,61 +1460,11 @@ func rowSig(r *engine.Row) string {
 	}, "|")
 }
 
-// Rows 当前全部输出行。
-func (s *EngineSource) Rows() []map[string]any {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
-	if eng == nil {
-		return nil
-	}
-	rows := eng.RowsForOutput()
-	out := make([]map[string]any, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, r.RowMap())
-	}
-	return out
-}
-
-// RowsTyped 给测试/CLI 用（保留强类型）。
-func (s *EngineSource) RowsTyped() []*engine.Row {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
-	if eng == nil {
-		return nil
-	}
-	return eng.RowsForOutput()
-}
-
-// Status 最近状态 + 引擎侧统计。
-func (s *EngineSource) Status() map[string]any {
-	s.mu.Lock()
-	eng := s.eng
-	lightTries, lightFails, fullBoots := s.lightTries, s.lightFails, s.fullBoots
-	out := map[string]any{}
-	for k, v := range s.status {
-		out[k] = v
-	}
-	s.mu.Unlock()
-	if eng != nil {
-		out["rounds"] = eng.RoundNo
-		out["tracked"] = len(eng.State)
-		out["events"] = len(eng.Events)
-		out["bars_fetched"] = eng.BarsFetched()
-		out["tdx_dead"] = eng.TDXDead
-		out["pool_dead"] = eng.DeadPoolDates() // 日历判定「不是交易日」的池日期（§7-A5）
-	}
-	// 取数通道恢复计数（复盘 §7-E2，**加法**，不改任何既有字段名）：
-	// 现场排查时这两个数就能说明「刚才是抖一下就轻连好了，还是连着失败升级到整 boot」。
-	out["reconnect_light"] = lightTries
-	out["reconnect_light_fails"] = lightFails
-	out["reconnect_full"] = fullBoots
-	return out
-}
-
 func (s *EngineSource) setStatus(patch map[string]any) {
 	s.mu.Lock()
+	if s.status == nil {
+		s.status = map[string]any{}
+	}
 	for k, v := range patch {
 		s.status[k] = v
 	}
@@ -1459,15 +1502,15 @@ func (s *EngineSource) logf(format string, a ...any) {
 
 // ChartMinute 某天分时（走 engine 缓存，TTL 由引擎按盘中/盘后决定）。
 func (s *EngineSource) ChartMinute(market int, code string, date int) map[string]any {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
+	s.chartMu.Lock()
+	defer s.chartMu.Unlock()
+	eng := s.chartEngine()
 	res := map[string]any{"key": fmt.Sprintf("%d:%s", market, code), "mode": "minute", "points": []any{}}
 	if eng == nil {
 		res["err"] = "未启动"
 		return res
 	}
-	pts, src, used := eng.MinutesForAt(code, market, engine.MinutesOpts{Date: date, UseSrc: true})
+	pts, src, used, failed := eng.ChartMinutes(code, market, date)
 	out := make([]map[string]any, 0, len(pts))
 	for _, p := range pts {
 		out = append(out, map[string]any{"t": p.Time, "p": p.Price, "v": p.Vol})
@@ -1476,16 +1519,20 @@ func (s *EngineSource) ChartMinute(market int, code string, date int) map[string
 	res["src"] = src
 	res["date"] = used // 画的是哪一天（周末/节假日会自动回到上一个交易日，界面要标出来）
 	if len(out) == 0 {
-		res["err"] = fmt.Sprintf("%d 没有分时数据（7709 0x0fb4 只认交易日）", used)
+		if failed {
+			res["err"] = fmt.Sprintf("%s 行情连接异常，稍后自动重试", code)
+		} else {
+			res["err"] = fmt.Sprintf("%s 在 %d 未返回分时点", code, used)
+		}
 	}
 	return res
 }
 
 // ChartDay 日K（force=false 吃缓存）。
 func (s *EngineSource) ChartDay(market int, code string, count int) map[string]any {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
+	s.chartMu.Lock()
+	defer s.chartMu.Unlock()
+	eng := s.chartEngine()
 	res := map[string]any{"key": fmt.Sprintf("%d:%s", market, code), "mode": "day", "bars": []any{}}
 	if eng == nil {
 		res["err"] = "未启动"
@@ -1505,7 +1552,19 @@ func (s *EngineSource) ChartDay(market int, code string, count int) map[string]a
 			return res
 		}
 	}
-	bars := eng.BarsFor(code, market, engine.BarsOpts{Count: count})
+	s.mu.Lock()
+	var bars []engine.Bar
+	if s.market != nil && s.market.owner == s.chartOwner {
+		bars = s.market.bars[code]
+	}
+	s.mu.Unlock()
+	if len(bars) == 0 {
+		age := 30.0
+		bars = eng.BarsFor(code, market, engine.BarsOpts{Count: count, Force: true, MaxAge: &age})
+	}
+	if len(bars) > count && count > 0 {
+		bars = bars[len(bars)-count:]
+	}
 	out := make([]map[string]any, 0, len(bars))
 	for _, b := range bars {
 		out = append(out, map[string]any{"d": b.D, "o": b.O, "h": b.H, "l": b.L, "c": b.C,
@@ -1514,35 +1573,3 @@ func (s *EngineSource) ChartDay(market int, code string, count int) map[string]a
 	res["bars"] = out
 	return res
 }
-
-// Events 事件流（前端事件流页初始快照）。
-func (s *EngineSource) Events(n int) []engine.Event {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
-	if eng == nil {
-		return nil
-	}
-	if n <= 0 || n > len(eng.Events) {
-		n = len(eng.Events)
-	}
-	return append([]engine.Event(nil), eng.Events[len(eng.Events)-n:]...)
-}
-
-// StateCodes 已跟踪的代码（调试用）。
-func (s *EngineSource) StateCodes() []string {
-	s.mu.Lock()
-	eng := s.eng
-	s.mu.Unlock()
-	if eng == nil {
-		return nil
-	}
-	out := make([]string, 0, len(eng.State))
-	for c := range eng.State {
-		out = append(out, c)
-	}
-	sort.Strings(out)
-	return out
-}
-
-var _ = json.Marshal

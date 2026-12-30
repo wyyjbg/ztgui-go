@@ -1,6 +1,9 @@
 package text
 
-import "slices"
+import (
+	"slices"
+	"sort"
+)
 
 // Affinity chooses the preceding or following logical text at a boundary.
 // The two edges can occupy different positions in bidi text or at a wrap.
@@ -18,93 +21,148 @@ type CaretPosition struct {
 
 type Range struct{ Start, End int }
 
+// Hit testing scans every stop, while movement near an edge can find
+// its next stop quickly. Their linear-search cutoffs differ.
+const (
+	indexedHitStops  = 6
+	indexedMoveStops = 8
+)
+
 type caretStop struct {
-	position CaretPosition
+	index    int
 	x        float32
-	// arrival is the visual direction from which this edge is reached.
-	arrival int
+	affinity Affinity
+	// arrival is the visual direction (-1, 0, or 1) from which this edge is reached.
+	arrival int8
+}
+
+func (s caretStop) position() CaretPosition {
+	return CaretPosition{Index: s.index, Affinity: s.affinity}
 }
 
 func (l *Layout) visualStops(li int) []caretStop {
 	line := &l.Lines[li]
-	if line.stops != nil {
-		return line.stops
+	if line.caret != nil && line.caret.stops != nil {
+		return line.caret.stops
 	}
-	if l.boundaries == nil {
-		var b Boundaries
-		b.Reset(l.Runes)
-		l.boundaries = b.GraphemeOffsets()
+	bounds := l.graphemeStarts()
+	// Per-offset flags for [line.Start, line.End]: bit 0 marks grapheme
+	// boundaries (avoiding per-glyph binary searches in bounds), bit 1 marks
+	// offsets emitted by the glyph scan (avoiding rescanning stops below).
+	const (
+		stopBound uint8 = 1 << iota
+		stopSeen
+	)
+	// A short line needs no heap allocation for these temporary flags.
+	n := line.End - line.Start + 1
+	var local [64]uint8
+	var flags []uint8
+	if n >= 0 && n <= len(local) {
+		flags = local[:n]
+	} else {
+		flags = make([]uint8, n)
 	}
-	var stops []caretStop
-	// Offsets the glyph scan appended, so the boundary sweep below skips
-	// them without rescanning the stops. Stops outside the line's range
-	// can't match a swept offset, so only in-range ones set a flag.
-	seen := make([]bool, line.End-line.Start+1)
-	line.upstream = slices.Clone(line.lineCarets())
+	first, _ := slices.BinarySearch(bounds, line.Start)
+	for k := first; k < len(bounds) && bounds[k] <= line.End; k++ {
+		flags[bounds[k]-line.Start] = stopBound
+	}
+	carets := l.lineCarets(line)
+	upstream := slices.Clone(carets)
+	line.caret.upstream = upstream
+	stops := make([]caretStop, 0, max(2*len(line.Glyphs), 1))
+	sorted, searchable := true, true
+	var prevX float32
 	for i := 0; i < len(line.Glyphs); {
-		g := line.Glyphs[i]
-		x0, x1 := g.X, g.X+g.Advance
-		i++
-		for i < len(line.Glyphs) && line.Glyphs[i].Cluster == g.Cluster && line.Glyphs[i].Runes == g.Runes {
-			x0 = min(x0, line.Glyphs[i].X)
-			x1 = max(x1, line.Glyphs[i].X+line.Glyphs[i].Advance)
-			i++
-		}
-		if g.Runes <= 0 {
+		c, next := l.clusterAt(line, i)
+		i = next
+		if c.runes <= 0 {
 			continue
 		}
-		for k := 0; k <= g.Runes; k++ {
-			at := g.Cluster + k
-			if _, ok := slices.BinarySearch(l.boundaries, at); !ok {
+		for k := 0; k <= c.runes; k++ {
+			at := c.start + k
+			inRange := at >= line.Start && at <= line.End
+			if inRange {
+				if flags[at-line.Start]&stopBound == 0 {
+					continue
+				}
+			} else if _, ok := slices.BinarySearch(bounds, at); !ok {
 				continue
 			}
-			x := x0 + (x1-x0)*float32(k)/float32(g.Runes)
-			if g.RTL {
-				x = x1 - (x1-x0)*float32(k)/float32(g.Runes)
-			}
-			affinity, arrival := Downstream, 0
+			x := c.edge(k)
+			affinity, arrival := Downstream, int8(0)
 			if k == 0 {
 				arrival = -1
 			}
-			if k == g.Runes {
+			if k == c.runes {
 				affinity, arrival = Upstream, 1
 			}
-			if g.RTL {
+			if c.rtl {
 				arrival = -arrival
 			}
-			if affinity == Upstream && at >= line.Start && at <= line.End {
-				line.upstream[at-line.Start] = x
+			if inRange {
+				if affinity == Upstream {
+					upstream[at-line.Start] = x
+				}
+				flags[at-line.Start] |= stopSeen
 			}
-			stops = append(stops, caretStop{CaretPosition{at, affinity}, x, arrival})
-			if at >= line.Start && at <= line.End {
-				seen[at-line.Start] = true
+			if len(stops) > 0 && !(x >= prevX) {
+				if x < prevX {
+					sorted = false
+				} else {
+					searchable = false
+				}
 			}
+			prevX = x
+			stops = append(stops, caretStop{index: at, x: x, affinity: affinity, arrival: arrival})
 		}
 	}
-	// Keep trimmed spaces and empty lines navigable too.
-	carets := line.lineCarets()
-	first, _ := slices.BinarySearch(l.boundaries, line.Start)
-	for k := first; k < len(l.boundaries) && l.boundaries[k] <= line.End; k++ {
-		at := l.boundaries[k]
-		if !seen[at-line.Start] {
-			stops = append(stops, caretStop{CaretPosition{at, Downstream}, carets[at-line.Start], 0})
+	// Keep trimmed spaces and empty lines navigable too. The end of a
+	// line that breaks there is its own upstream: hit there, the caret
+	// stays on the line rather than going to the start of the next.
+	soft := li+1 < len(l.Lines) && l.Lines[li+1].Start == line.End
+	for k := first; k < len(bounds) && bounds[k] <= line.End; k++ {
+		at := bounds[k]
+		if flags[at-line.Start]&stopSeen == 0 {
+			affinity := Downstream
+			if at == line.End && soft && at > line.Start {
+				affinity = Upstream
+			}
+			x := carets[at-line.Start]
+			if len(stops) > 0 && !(x >= prevX) {
+				if x < prevX {
+					sorted = false
+				} else {
+					searchable = false
+				}
+			}
+			prevX = x
+			stops = append(stops, caretStop{index: at, x: x, affinity: affinity})
 		}
 	}
 	if len(stops) == 0 {
-		stops = append(stops, caretStop{CaretPosition{line.Start, Downstream}, line.X, 0})
+		stops = append(stops, caretStop{index: line.Start, x: line.X, affinity: Downstream})
 	}
-	slices.SortStableFunc(stops, func(a, b caretStop) int {
-		if a.x < b.x {
-			return -1
-		}
-		if a.x > b.x {
-			return 1
-		}
-		return 0
-	})
-	line.stops = stops
+	if !sorted {
+		slices.SortStableFunc(stops, func(a, b caretStop) int {
+			if a.x < b.x {
+				return -1
+			}
+			if a.x > b.x {
+				return 1
+			}
+			return 0
+		})
+	}
+	line.caret.stops = stops
+	// Unordered comparisons (NaNs) preserve the original sort and search.
+	// Otherwise the scan or stable sort has established coordinate order.
+	line.caret.indexedStops = len(stops) > indexedHitStops && searchable
 	return stops
 }
+
+// CaretLine returns the index of the line the caret at p is drawn on: with
+// Upstream affinity at a soft line break, the line that ends there.
+func (l *Layout) CaretLine(p CaretPosition) int { return l.caretLine(p) }
 
 func (l *Layout) caretLine(p CaretPosition) int {
 	li := l.LineAt(p.Index)
@@ -123,12 +181,16 @@ func (l *Layout) CaretAt(p CaretPosition) (x, y, h float32) {
 	li := l.caretLine(p)
 	l.visualStops(li)
 	line := &l.Lines[li]
-	i := max(0, min(p.Index-line.Start, len(line.carets)-1))
-	x = line.carets[i]
+	return line.caretX(p), line.Y, line.Height
+}
+
+func (line *Line) caretX(p CaretPosition) float32 {
+	lc := line.caret
+	i := max(0, min(p.Index-line.Start, len(lc.carets)-1))
 	if p.Affinity == Upstream {
-		x = line.upstream[i]
+		return lc.upstream[i]
 	}
-	return x, line.Y, line.Height
+	return lc.carets[i]
 }
 
 // PositionAt hit-tests whole graphemes, retaining the visual edge chosen.
@@ -144,16 +206,55 @@ func (l *Layout) PositionAt(x, y float32) CaretPosition {
 		}
 	}
 	stops := l.visualStops(li)
-	best, distance := stops[0], float32(-1)
-	for _, s := range stops {
+	// A non-finite query retains the linear scan's comparison behavior.
+	if l.Lines[li].caret.indexedStops && x-x == 0 {
+		return nearestStop(stops, x)
+	}
+	best := stops[0]
+	distance := abs(best.x - x)
+	for _, s := range stops[1:] {
 		d := abs(s.x - x)
 		// Affinity breaks ties at one offset, not across offsets sharing
 		// an edge, such as the positions before and after a trimmed space.
-		if distance < 0 || d < distance || d == distance && s.position.Index == best.position.Index && s.position.Affinity == Downstream {
+		if d < distance || d == distance && s.index == best.index && s.affinity == Downstream {
 			best, distance = s, d
 		}
 	}
-	return best.position
+	return best.position()
+}
+
+// nearestStop finds the nearest distance on either side of x, then
+// starts at the first stop tied at that distance (including rounding
+// ties), just as PositionAt's linear scan does.
+func nearestStop(stops []caretStop, x float32) CaretPosition {
+	at := sort.Search(len(stops), func(i int) bool { return stops[i].x >= x })
+	distance := float32(0)
+	if at == len(stops) {
+		distance = abs(stops[at-1].x - x)
+	} else {
+		distance = abs(stops[at].x - x)
+		if at > 0 {
+			distance = min(distance, abs(stops[at-1].x-x))
+		}
+	}
+	first := at
+	if first > 0 && abs(stops[first-1].x-x) == distance {
+		first--
+		if first > 0 && abs(stops[first-1].x-x) == distance {
+			first = sort.Search(first, func(i int) bool { return abs(stops[i].x-x) <= distance })
+		}
+	}
+	best := stops[first]
+	if best.affinity == Downstream {
+		return best.position()
+	}
+	for i := first + 1; i < len(stops) && abs(stops[i].x-x) == distance; i++ {
+		s := stops[i]
+		if s.index == best.index && s.affinity == Downstream {
+			return s.position()
+		}
+	}
+	return best.position()
 }
 
 func abs(x float32) float32 {
@@ -171,9 +272,39 @@ func arriving(stops []caretStop, x float32, direction int) CaretPosition {
 		if abs(s.x-x) > 0.01 {
 			continue
 		}
-		p = s.position
-		if s.arrival == direction {
+		p = s.position()
+		if int(s.arrival) == direction {
 			return p
+		}
+	}
+	return p
+}
+
+// arrivingAt searches backwards from a known target stop only when
+// nearby coordinates may share the arrival edge, preserving scan order.
+// Compare the rounded distance, rather than a rounded x±tolerance.
+func arrivingAt(stops []caretStop, at, direction int, indexed bool) CaretPosition {
+	x := stops[at].x
+	if !indexed || x-x != 0 {
+		return arriving(stops, x, direction)
+	}
+	first := at
+	if first > 0 && abs(stops[first-1].x-x) <= 0.01 {
+		first--
+		if first > 0 && abs(stops[first-1].x-x) <= 0.01 {
+			first = sort.Search(first, func(i int) bool {
+				return abs(stops[i].x-x) <= 0.01
+			})
+		}
+	}
+	var p CaretPosition
+	for _, s := range stops[first:] {
+		if abs(s.x-x) > 0.01 {
+			break
+		}
+		p = s.position()
+		if int(s.arrival) == direction {
+			break
 		}
 	}
 	return p
@@ -190,9 +321,29 @@ func (l *Layout) MoveCaret(p CaretPosition, direction int) CaretPosition {
 		direction = 1
 	}
 	li := l.caretLine(p)
-	x, _, _ := l.CaretAt(p)
+	var x float32
+	// The out-of-range case retains CaretAt's clamping and line choice.
+	if p.Index < 0 || p.Index > len(l.Runes) {
+		x, _, _ = l.CaretAt(p)
+	}
 	stops := l.visualStops(li)
-	if direction > 0 {
+	if p.Index >= 0 && p.Index <= len(l.Runes) {
+		x = l.Lines[li].caretX(p)
+	}
+	// A rightward move at the beginning can already finish both scans
+	// within the first few stops. Leave that path linear.
+	if len(stops) > indexedMoveStops && l.Lines[li].caret.indexedStops && x-x == 0 &&
+		(direction < 0 || x+0.001 >= stops[indexedMoveStops].x) {
+		i := 0
+		if direction > 0 {
+			i = sort.Search(len(stops), func(i int) bool { return stops[i].x > x+0.001 })
+		} else {
+			i = sort.Search(len(stops), func(i int) bool { return stops[i].x >= x-0.001 }) - 1
+		}
+		if i >= 0 && i < len(stops) {
+			return arrivingAt(stops, i, direction, true)
+		}
+	} else if direction > 0 {
 		for _, s := range stops {
 			if s.x > x+0.001 {
 				return arriving(stops, s.x, direction)
@@ -213,11 +364,11 @@ func (l *Layout) MoveCaret(p CaretPosition, direction int) CaretPosition {
 		return p
 	}
 	stops = l.visualStops(next)
-	x = stops[0].x
+	i := 0
 	if direction < 0 {
-		x = stops[len(stops)-1].x
+		i = len(stops) - 1
 	}
-	return arriving(stops, x, direction)
+	return arrivingAt(stops, i, direction, len(stops) > indexedMoveStops && l.Lines[next].caret.indexedStops)
 }
 
 // SelectionRanges returns logical ranges covered by a visual gesture.
@@ -229,8 +380,9 @@ func (l *Layout) SelectionRanges(a, b CaretPosition) []Range {
 	ai, bi := l.caretLine(a), l.caretLine(b)
 	ax, _, _ := l.CaretAt(a)
 	bx, _, _ := l.CaretAt(b)
+	aPos := a
 	if ai > bi {
-		ai, bi, ax, bx = bi, ai, bx, ax
+		ai, bi, ax, bx, aPos = bi, ai, bx, ax, b
 	}
 	var ranges []Range
 	for li := ai; li <= bi; li++ {
@@ -255,9 +407,10 @@ func (l *Layout) SelectionRanges(a, b CaretPosition) []Range {
 			}
 		}
 		l.visualStops(li)
-		first, _ := slices.BinarySearch(l.boundaries, line.Start)
-		for k := first; k+1 < len(l.boundaries) && l.boundaries[k] < line.End; k++ {
-			start, end := l.boundaries[k], l.boundaries[k+1]
+		bounds := l.graphemeStarts()
+		first, _ := slices.BinarySearch(bounds, line.Start)
+		for k := first; k+1 < len(bounds) && bounds[k] < line.End; k++ {
+			start, end := bounds[k], bounds[k+1]
 			if start < line.Start || end > line.End {
 				continue
 			}
@@ -268,8 +421,19 @@ func (l *Layout) SelectionRanges(a, b CaretPosition) []Range {
 				ranges = append(ranges, Range{start, end})
 			}
 		}
-		if li < bi && li+1 < len(l.Lines) && l.Lines[li+1].Start > line.End {
-			ranges = append(ranges, Range{line.End, l.Lines[li+1].Start})
+		if li < bi && li+1 < len(l.Lines) {
+			trim := line.End
+			if !l.Params.KeepSpaces {
+				for trim > line.Start && hangs(l.Runes[trim-1]) {
+					trim--
+				}
+			}
+			if li == ai && aPos.Index > trim && aPos.Index <= line.End {
+				trim = aPos.Index
+			}
+			if trim < l.Lines[li+1].Start {
+				ranges = append(ranges, Range{trim, l.Lines[li+1].Start})
+			}
 		}
 	}
 	slices.SortFunc(ranges, func(a, b Range) int { return a.Start - b.Start })
@@ -282,4 +446,43 @@ func (l *Layout) SelectionRanges(a, b CaretPosition) []Range {
 		}
 	}
 	return out
+}
+
+// graphemeStarts returns the start of every grapheme of the text, then
+// len(Runes), finding them once.
+func (l *Layout) graphemeStarts() []int {
+	ex := l.getExtra()
+	if ex.boundaries == nil {
+		var b Boundaries
+		b.Reset(l.Runes)
+		ex.boundaries = b.GraphemeOffsets()
+	}
+	return ex.boundaries
+}
+
+// PreviousBoundary returns the grapheme boundary before rune index, 0 at
+// the start, and NextBoundary the one after it, len(Runes) at the end:
+// where a custom text control's Backspace and Delete stop, or its caret
+// moves in the text's order, never inside a cluster of runes.
+func (l *Layout) PreviousBoundary(index int) int {
+	b := l.graphemeStarts()
+	i, _ := slices.BinarySearch(b, index)
+	if i == 0 {
+		return 0
+	}
+	return b[i-1]
+}
+
+// NextBoundary returns the grapheme boundary after rune index (see
+// PreviousBoundary).
+func (l *Layout) NextBoundary(index int) int {
+	b := l.graphemeStarts()
+	i, found := slices.BinarySearch(b, index)
+	if found {
+		i++
+	}
+	if i >= len(b) {
+		return len(l.Runes)
+	}
+	return b[i]
 }

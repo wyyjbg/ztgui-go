@@ -18,8 +18,9 @@ import (
 // premultiplied BGRA on a layered window without a redirection bitmap
 // either, which blends over the webview as a layered window does. Native
 // UI drawn in memory shows the same way on its surface's window; drawn on
-// the GPU, through the renderer's swap chain, on a device of its own
-// (d3d11.NewComposed).
+// the GPU, through the renderer's swap chain (d3d11.NewComposed).
+// The renderer borrows the same hardware D3D11 device and has its own
+// DirectComposition device.
 //
 // The windows share a Direct3D 11 device and a DirectComposition device.
 // When the GPU device is removed (a driver update, a GPU reset), which its
@@ -39,6 +40,7 @@ var (
 
 	iidIDXGIDevice         = guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c")
 	iidIDXGIFactory1       = guid("770aae78-f26f-4dba-a829-253c83d1b387")
+	iidIDXGIFactory2       = guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0")
 	iidID3D11Device4       = guid("8992ab71-02e6-4b8d-ba48-b056dcda42c4")
 	iidID3D11Texture2D     = guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
 	iidIDCompositionDevice = guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3")
@@ -74,6 +76,7 @@ const (
 type composition struct {
 	d3d, ctx, dcomp uintptr
 	software        bool
+	lease           *device.Lease
 	// removed is the event that tells the GPU device was removed, which a
 	// goroutine waits for (watch), and cookie its registration; removed is
 	// 0 without ID3D11Device4 (Windows 10 before 1607).
@@ -101,17 +104,17 @@ func (b *Backend) composition() *composition {
 	if c.software {
 		log.Print("mygo: DirectComposition draws with WARP, without the GPU")
 	}
-	c.watch(b.appHwnd)
+	c.watch(b)
 	b.comp = c
 	return c
 }
 
 func newComposition() (*composition, error) {
-	c := &composition{}
-	var err error
-	if c.d3d, c.ctx, c.software, err = device.New(); err != nil {
+	lease, err := device.Acquire()
+	if err != nil {
 		return nil, err
 	}
+	c := &composition{d3d: lease.Device, ctx: lease.Context, software: lease.Software, lease: lease}
 	if err := procDCompositionCreateDevice.Find(); err != nil {
 		c.free()
 		return nil, err
@@ -137,7 +140,7 @@ func backoff(fails int) time.Duration { return min(time.Second<<min(fails, 6), t
 // watch has a goroutine wait for the GPU device to be removed and tell the
 // application window (deviceRemoved). free signals the event too, which
 // ends the goroutine; the main thread closes it.
-func (c *composition) watch(appHwnd uintptr) {
+func (c *composition) watch(b *Backend) {
 	dev := queryInterface(c.d3d, &iidID3D11Device4)
 	if dev == 0 {
 		return
@@ -154,7 +157,9 @@ func (c *composition) watch(appHwnd uintptr) {
 	c.removed = event
 	go func() {
 		procWaitForSingleObject.Call(event, infinite)
-		postMessage(appHwnd, wmAppDeviceRemoved, event, 0)
+		if !b.postApp(wmAppDeviceRemoved, event, 0) {
+			procCloseHandle.Call(event)
+		}
 	}()
 }
 
@@ -186,12 +191,15 @@ func (c *composition) free() {
 		procSetEvent.Call(c.removed) // ends the goroutine of watch
 		c.removed = 0
 	}
-	for _, p := range []*uintptr{&c.dcomp, &c.ctx, &c.d3d} {
-		if *p != 0 {
-			release(*p)
-			*p = 0
-		}
+	if c.dcomp != 0 {
+		release(c.dcomp)
+		c.dcomp = 0
 	}
+	if c.lease != nil {
+		c.lease.Release()
+		c.lease = nil
+	}
+	c.ctx, c.d3d = 0, 0
 }
 
 // loseComposition drops the device after it failed, as when the GPU was
@@ -208,8 +216,24 @@ func (b *Backend) loseComposition(err error) {
 		if s.comp != nil {
 			s.comp.free()
 		}
+		if freeBackingFn != nil && s.layer != nil {
+			freed := false
+			for _, v := range s.w.webViews {
+				if v.backSC != 0 {
+					freeBackingFn(v)
+					freed = true
+				}
+			}
+			if freed {
+				s.layer.commit()
+			}
+		}
 	}
 	if b.comp != nil {
+		const getDeviceRemovedReason = 39 // ID3D11Device
+		if failed(comCall(b.comp.d3d, getDeviceRemovedReason)) {
+			b.comp.lease.Invalidate()
+		}
 		b.comp.free()
 		b.comp = nil
 	}
@@ -250,14 +274,20 @@ func (b *Backend) recompose() {
 	}
 	// Frames drawn in memory that could not show draw again.
 	for _, s := range b.surfaces {
-		if s.comp == nil || s.comp.dev != nil {
-			continue
+		if s.comp != nil && s.comp.dev == nil {
+			if time.Now().Before(s.comp.retry) {
+				b.composeLater(s.comp.retry)
+			} else {
+				s.RequestFrame()
+			}
 		}
-		if time.Now().Before(s.comp.retry) {
-			b.composeLater(s.comp.retry)
-			continue
+		if refreshBackingFn != nil && s.layer != nil {
+			for _, v := range s.w.webViews {
+				if v.backVis != 0 && v.shown && v.webBG != 0 && v.backSC == 0 {
+					refreshBackingFn(v)
+				}
+			}
 		}
-		s.RequestFrame()
 	}
 }
 

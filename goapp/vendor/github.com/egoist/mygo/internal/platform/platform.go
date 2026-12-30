@@ -16,14 +16,44 @@ import (
 	"github.com/egoist/mygo/transfer"
 )
 
+// ErrDownloadCanceled is the cause a download the app canceled ends with;
+// mygo.ErrDownloadCanceled equals it, so a backend reports the cancel with
+// it and the core does not wrap it twice.
+var ErrDownloadCanceled error = DownloadError("mygo: download canceled")
+
+// ErrNoDownload is what download controls (DownloadAction) return for a
+// download that is not running.
+var ErrNoDownload error = DownloadError("mygo: no such download in progress")
+
+// DownloadError is an error of downloads: a type, so that its values are
+// static data rather than what every app's initialization makes.
+type DownloadError string
+
+func (e DownloadError) Error() string { return string(e) }
+
 // ErrUnsupported is returned by features the current backend cannot provide.
 // It is errors.ErrUnsupported too (errors.Is), which apps check.
 var ErrUnsupported error = unsupportedError{}
+
+// Unsupported returns ErrUnsupported in a backend's own words, a browser's
+// or a phone's: Error reports message, and errors.Is matches it as
+// ErrUnsupported and errors.ErrUnsupported.
+func Unsupported(message string) error { return unsupportedMessage(message) }
 
 type unsupportedError struct{}
 
 func (unsupportedError) Error() string        { return "not supported on this platform" }
 func (unsupportedError) Is(target error) bool { return target == errors.ErrUnsupported }
+
+type unsupportedMessage string
+
+func (e unsupportedMessage) Error() string { return string(e) }
+func (unsupportedMessage) Unwrap() error   { return ErrUnsupported }
+
+// ErrNavigated is what CallAsyncFunction fails with when the document the
+// body ran in went away before it answered, and what Page.Eval returns
+// then.
+var ErrNavigated = errors.New("mygo: the page navigated away before it answered")
 
 // ErrNotificationsDenied is what ShowNotification fails with when the user
 // does not allow the app to show notifications.
@@ -43,8 +73,11 @@ type Rect struct{ X, Y, Width, Height int }
 // with a hidden title bar, in DIPs: they sit in a band of Height along the
 // top edge, Left wide from the left edge and Right wide from the right,
 // and end Bottom below the top edge, which is Height where they fill the
-// band.
-type TitleBar struct{ Height, Left, Right, Bottom int }
+// band. ControlsLeft is how far from the left edge the controls on the
+// left start, as the traffic lights' close button on macOS, and
+// ControlsRight how far from the right edge those on the right end: the
+// room before them, part of Left and Right.
+type TitleBar struct{ Height, Left, Right, Bottom, ControlsLeft, ControlsRight int }
 
 // Color is an 8-bit RGBA color.
 type Color struct{ R, G, B, A uint8 }
@@ -116,10 +149,11 @@ type Backend interface {
 	// NewTray makes a tray icon. id is TrayOptions.ID, which Linux needs
 	// as the icon is made; the other backends take it through Tray.SetID.
 	NewTray(id string, h TrayHandler) (Tray, error)
-	// RegisterHotkey makes accelerator a global shortcut. description says
-	// what it does, for desktops that show the app's shortcuts to the
-	// user; such desktops tell the keys they bound with HotkeyBound.
-	RegisterHotkey(id int, accelerator, description string) error
+	// RegisterHotkey makes accelerator a global shortcut. o names it and
+	// says what it does, for desktops that bind the app's shortcuts and
+	// show them to the user; such desktops tell the keys they bound with
+	// HotkeyBound.
+	RegisterHotkey(id int, accelerator string, o HotkeyOptions) error
 	UnregisterHotkey(id int)
 
 	NotificationsSupported() bool
@@ -155,6 +189,24 @@ type WindowStateWindow interface {
 // that only apps setting a region link it.
 type InputRegionWindow interface {
 	SetInputRegion(region []Rect)
+}
+
+// ThumbButton is a button of a thumbnail toolbar (ThumbBarWindow): the core
+// resolves the buttons of the public SetThumbBar into these, in the order
+// the shell reports a click by (the button's index). Icon is always the
+// button's PNG; the backend compares it with the one it has.
+type ThumbButton struct {
+	Icon     []byte
+	ToolTip  string
+	Disabled bool
+	Hidden   bool
+}
+
+// ThumbBarWindow is a window with a thumbnail toolbar, the row of small
+// buttons Windows shows under a taskbar button's live preview
+// (SetThumbBar). Apart from Window, so that only apps setting one link it.
+type ThumbBarWindow interface {
+	SetThumbBar(buttons []ThumbButton) error
 }
 
 // WindowStateBackend restores windows at their pixels (Windows):
@@ -194,6 +246,9 @@ type ExitBackend interface {
 // AppOptions configures Backend.Init.
 type AppOptions struct {
 	Name string
+	// Slug names the app's files, among them its desktop entry, "" for an
+	// app the CLI did not build. Only meaningful on Linux.
+	Slug string
 	// ActivationPolicy is "regular" (default), "accessory" or "prohibited".
 	// Only meaningful on macOS.
 	ActivationPolicy string
@@ -201,9 +256,12 @@ type AppOptions struct {
 	// may draw with its DMA-BUF renderer. Only meaningful on Linux.
 	DMABUFRenderer string
 	// Background starts the app without bringing it to the front, as
-	// `mygo dev -background` asks. Only meaningful on macOS, where an
-	// executable that is no bundle is brought there as it starts; the
-	// core shows the windows without the focus everywhere.
+	// `mygo dev -background` asks: on macOS, where an executable that is
+	// no bundle is brought there as it starts, it does not activate, and
+	// on macOS and Windows ShowInactive orders a window in behind the
+	// active app's windows, rather than over them, while another app is
+	// the active one. The core shows the windows without the focus
+	// everywhere.
 	Background bool
 }
 
@@ -243,6 +301,10 @@ type AppHandler interface {
 	// for apps has for one, as it writes them, "" when it bound none.
 	HotkeyBound(id int, keys string)
 	NotificationClicked(id string)
+	// NotificationAction reports the user's tap of an action of the
+	// notification with id; the notification is gone, removed by the
+	// system or by the backend.
+	NotificationAction(id, action string)
 	// MediaCommand reports a media key or a remote command for what
 	// NowPlaying shows; position is where MediaSeek asks to go.
 	MediaCommand(cmd MediaCommand, position time.Duration)
@@ -403,9 +465,14 @@ type WindowOptions struct {
 	X, Y           int
 	Width, Height  int
 	Center         bool
-	UseContentSize bool
+	UseContentSize bool // Width and Height are the content's, not the frame's
 	MinSize        Size
 	MaxSize        Size
+	// ContentLimits makes MinSize and MaxSize, and the limits
+	// SetMinimumSize and SetMaximumSize give later, bound the content
+	// rather than the frame: what the app asked for with UseContentSize,
+	// which a window restored to its frame's size no longer has.
+	ContentLimits bool
 	// StateBounds is the window's restored normal rectangle in the
 	// screen's pixels, set by WindowStateBackend. It overrides X, Y,
 	// Width and Height.
@@ -426,6 +493,9 @@ type WindowOptions struct {
 	HasShadow      bool
 	Frameless      bool
 	Transparent    bool
+	// ConsumeActivationClick withholds the activation press from a
+	// window's content (macOS, Windows). Other platforms ignore it.
+	ConsumeActivationClick bool
 	// BackgroundColor is painted before the page renders; nil keeps the
 	// platform default.
 	BackgroundColor *Color
@@ -434,12 +504,13 @@ type WindowOptions struct {
 	// AppKit's traffic lights on macOS, and on Linux and Windows controls
 	// the backend puts over the page (see Window.TitleBar).
 	TitleBarStyle string
-	// TitleBarHeight is the height of a hidden title bar in DIPs (Linux,
-	// Windows); 0 is the backend's own.
+	// TitleBarHeight is the height of a hidden title bar in DIPs; 0 is the
+	// backend's own.
 	TitleBarHeight int
 	// HideWindowButtons hides the window controls of a hidden title bar,
 	// which the page draws itself: TitleBar is then zero.
 	HideWindowButtons    bool
+	HideTabsWhenPushed   bool
 	TrafficLightPosition *Point
 	Vibrancy             string
 	// VibrancyTint tints the material, where the platform's material takes
@@ -447,7 +518,8 @@ type WindowOptions struct {
 	VibrancyTint *Color
 	// CornerRadius rounds a frameless window's corners, in DIPs: its
 	// content and material are cut to them (macOS), or the system rounds
-	// it with its own corners (Windows 11).
+	// it with its own corners (Windows 11). On macOS a titled window's
+	// corners are drawn by the system at it.
 	CornerRadius int
 	Opacity      float64
 	Parent       Window
@@ -488,6 +560,10 @@ type WindowOptions struct {
 	// Autoplay lets the page play audible media without a user gesture
 	// (mygo.PageOptions.Autoplay).
 	Autoplay bool
+	// HighRefreshRate lets WebKit follow the display's refresh rate above
+	// 60 Hz instead of preferring updates near 60 FPS
+	// (mygo.PageOptions.HighRefreshRate).
+	HighRefreshRate bool
 	// PictureInPicture lets the page's videos go into picture in picture
 	// (macOS, WebKit's private _allowsPictureInPictureMediaPlayback);
 	// WebView2 lets them already, and WebKitGTK has none.
@@ -498,6 +574,11 @@ type WindowOptions struct {
 	// PinchZoom lets a pinch magnify the page; the backends turn it off
 	// where their webview has it on by default (mygo.PageOptions.PinchZoom).
 	PinchZoom bool
+	// ZoomControl lets the user zoom the page with the wheel and the
+	// browser's zoom keys, where the webview has them (Windows,
+	// mygo.PageOptions.ZoomControl); the backend reports the zoom
+	// through WindowHandler.ZoomChanged.
+	ZoomControl bool
 	// DataStore is the website data store of the page, one of
 	// AppController.NewDataStore; nil is the default store. A window
 	// opened by window.open has its opener's.
@@ -517,8 +598,22 @@ type WindowOptions struct {
 	OwnScene bool
 }
 
+// SessionProxyConfig describes an HTTP CONNECT proxy for one desktop website data store.
+type SessionProxyConfig struct {
+	// HTTPProxy is the proxy endpoint as an http URL with a numeric IP address
+	// and explicit port (for example "http://127.0.0.1:8080" or "http://[::1]:8080").
+	// Hostnames are rejected so the proxy destination cannot be redirected by
+	// DNS resolution or rebinding and so proxy auth challenges match unambiguously.
+	HTTPProxy string
+	// Username is the optional HTTP Basic proxy username.
+	Username string
+	// Password is the optional HTTP Basic proxy password.
+	Password string
+}
+
 // DataStoreOptions describe a website data store (AppController.NewDataStore).
 type DataStoreOptions struct {
+	Proxy *SessionProxyConfig
 	// ID identifies a persistent store from one run to the next: a UUID
 	// in lowercase hex with dashes, which the core derives from the
 	// session's name. It is empty for an ephemeral store.
@@ -655,6 +750,9 @@ type Window interface {
 	// "paused" or "error", value between 0 and 1.
 	SetProgressBar(state string, value float64)
 	FlashFrame(flash bool)
+	// SetAspectRatio keeps the window's content at width/height ratio
+	// while the user resizes it; 0 removes the constraint.
+	SetAspectRatio(ratio float64)
 	SetSkipTaskbar(v bool)
 	SetVisibleOnAllWorkspaces(v bool)
 	// SetIcon sets the window icon from a PNG image; nil restores the
@@ -716,7 +814,9 @@ type Page interface {
 	// CallAsyncFunction runs body as the body of an async function in the
 	// main frame, awaits it and reports the returned value, which the
 	// caller arranges to be a string. err is non-nil when the body fails to
-	// compile or the evaluation fails natively. Page CSP does not apply.
+	// compile or the evaluation fails natively, and is ErrNavigated when
+	// the webview tells that the document it ran in went away. Page CSP
+	// does not apply.
 	CallAsyncFunction(body string, cb func(result string, err error))
 	SetZoom(factor float64)
 	Zoom() float64
@@ -760,6 +860,22 @@ type Page interface {
 	// the main thread exactly once, maybe before PictureInPictureActive
 	// returns.
 	PictureInPictureActive(cb func(active bool))
+	// SetMemoryTarget asks the web engine to keep the page's memory at
+	// target, applied once the web view is made; a backend without such
+	// a hint does nothing.
+	SetMemoryTarget(target MemoryTarget)
+	// Suspend suspends the page, which must not show: its scripts,
+	// timers and animations stop, and the engine may give its memory
+	// back. cb runs on the main thread exactly once, maybe before Suspend
+	// returns, with nil once the page is suspended, ErrUnsupported where
+	// the backend can't suspend a page.
+	Suspend(cb func(err error))
+	// Resume lets a page that Suspend suspended run again; it does
+	// nothing for one running.
+	Resume()
+	// IsSuspended reports whether the page is suspended, false where the
+	// backend can't suspend a page.
+	IsSuspended() bool
 	// SessionState returns the engine's own state of the page's
 	// back/forward list, with the scroll positions and form state it
 	// saved of its entries, nil where the backend keeps none.
@@ -784,6 +900,32 @@ type Page interface {
 	Print()
 }
 
+// DownloadProgress reports how far the download of url saved at path
+// got, which the handler h of its page heard of, total 0 when unknown: the
+// function a backend's LinkDownloadControls is given (DownloadAction).
+type DownloadProgress func(h WindowHandler, url, path string, received, total int64)
+
+// DownloadAction is what a backend's download controls do to the download
+// of a page: the function its LinkDownloadControls returns, given the
+// function that reports progress (DownloadProgress), neither of which a
+// backend method or WindowHandler reaches, so that apps that never
+// control a download link none of them. It controls the download of url
+// saved at path, which DownloadStarted reported; pausing and resuming
+// return ErrUnsupported where the engine cannot pause (WKWebView,
+// WebKitGTK), and it returns ErrNoDownload when no such download is
+// running.
+type DownloadAction int
+
+const (
+	DownloadPause DownloadAction = iota
+	DownloadResume
+	DownloadCancel
+	// DownloadWatch has the backend report the download's progress
+	// (DownloadProgress) from then on, once: backends
+	// report none of a download nobody watches.
+	DownloadWatch
+)
+
 // CaptureKind is a kind of device a page captures (Page.CaptureState).
 type CaptureKind int
 
@@ -805,6 +947,16 @@ const (
 	CaptureMuted
 )
 
+// MemoryTarget is how much memory a page's web engine aims to use
+// (Page.SetMemoryTarget). The values are WebView2's
+// COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL.
+type MemoryTarget int
+
+const (
+	MemoryNormal MemoryTarget = iota
+	MemoryLow
+)
+
 // WebView is a web view in a window showing a Surface, which its content
 // places (Surface.NewWebView, Surface.PlaceWebViews): under the surface,
 // which shows it where its frames are transparent, as holes
@@ -824,6 +976,15 @@ type WebView interface {
 	// Backends close the web views of a window that closes before telling
 	// its WindowHandler.Closed, and Close does nothing then.
 	Close()
+}
+
+// ContentSizeWebView is a WebView showing content of the app's whose
+// size in pixels may change without its placement changing, as a
+// swap chain the app resizes (Windows): the content places it again when
+// ContentSize changes. ContentSize returns 0, 0 for any other content.
+type ContentSizeWebView interface {
+	WebView
+	ContentSize() (width, height int32)
 }
 
 // WebViewPlacement is where the content of a surface shows a web view
@@ -963,6 +1124,10 @@ type WindowHandler interface {
 	RenderProcessGone(reason string)
 	// AudibleChanged is called when Page.IsAudible changes.
 	AudibleChanged(audible bool)
+	// ZoomChanged is called when the page's zoom changed from Window.Zoom
+	// without the core's SetZoom, as when the user zooms it
+	// (mygo.PageOptions.ZoomControl).
+	ZoomChanged()
 	// CaptureStateChanged is called when Page.CaptureState of kind may
 	// have changed, with its state.
 	CaptureStateChanged(kind CaptureKind, state CaptureState)
@@ -977,6 +1142,8 @@ type WindowHandler interface {
 	// PermissionRequested asks whether the page at origin may use kinds:
 	// "camera", "microphone", "geolocation" or "notifications".
 	PermissionRequested(kinds []string, origin string) bool
+	// Trusts reports whether the page at origin is the app's own.
+	Trusts(origin string) bool
 	// AuthRequested answers an HTTP authentication challenge of the page,
 	// or of what it loads.
 	AuthRequested(req AuthRequest) AuthResponse
@@ -1000,13 +1167,21 @@ type WindowHandler interface {
 	// backend describes its menu only while it does.
 	ContextMenu(m *ContextMenu) ContextMenuResponse
 	HandlesContextMenu() bool
+	// FileChooser asks how to answer a page's <input type="file"> request,
+	// and HandlesFileChooser whether to ask at all: a backend intercepts
+	// file choosers only while it does.
+	FileChooser(req FileChooserRequest) FileChooserResponse
+	HandlesFileChooser() bool
 
 	// SurfaceEvent delivers input on the window's Surface, and changes of
 	// it. For FileDragOver and FileDrop it reports whether the content
 	// takes the files where they are, for KeyPressed whether it took
 	// the key itself, which the system then leaves alone (Windows opens no
 	// menu for Alt and the key), for TextComposition whether it took the
-	// composition, which the input method gives up otherwise (macOS), and
+	// composition, which the input method gives up otherwise (macOS), for
+	// PointerScroll whether the content scrolled or a handler took it
+	// (with Swipe, whether a handler took it or the content scrolled
+	// sideways), and
 	// for SurfaceCommandEnabled whether the command would act; it returns
 	// false for other events.
 	SurfaceEvent(ev SurfaceEvent) bool
@@ -1045,6 +1220,13 @@ type NewWindowRequest struct {
 
 // SchemeRequest is a request for a custom protocol.
 type SchemeRequest struct {
+	BodyReservation SchemeBodyReservation
+	// BodyUncounted is set when a backend left a BytesBody uncounted against
+	// SchemeBodyLimits (darwin for POSTs to the bridge's IPC path while
+	// BridgeFetch is active), so the core counts it if it is not a bridge
+	// message.
+	BodyUncounted bool
+	RejectStatus  int // Nonzero when the native request body could not be accepted.
 	// Context is cancelled when the webview no longer needs the response.
 	Context context.Context
 	Method  string
@@ -1053,11 +1235,61 @@ type SchemeRequest struct {
 	// not import net/http, which builds for browsers leave out: values of
 	// either type assign to the other.
 	Header map[string][]string
-	// Body is nil for requests without a body.
+	// Body is nil for requests without a body. Backends, which hold the
+	// whole body, pass it as BytesBody, whose length becomes the
+	// request's ContentLength.
 	Body io.ReadCloser
 	// Responder methods must be called on the main thread, Respond first.
 	Responder SchemeResponder
 }
+
+// BytesBody is a SchemeRequest's body held in memory. Its Len tells the
+// request's ContentLength, which io.NopCloser would hide: handlers that
+// trust it, as httputil.ReverseProxy, would drop the body. It has only
+// Read, Len and Close, which every app keeps (a bytes.Reader's other
+// methods would grow apps by 8 KB).
+func BytesBody(b []byte) io.ReadCloser { return &bytesBody{b} }
+
+type bytesBody struct{ b []byte }
+
+func (r *bytesBody) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b)
+	r.b = r.b[n:]
+	return n, nil
+}
+
+func (r *bytesBody) Len() int { return len(r.b) }
+
+// BodyBytes returns the request's body held in memory, if it is one
+// (BytesBody), without copying or consuming it.
+func (r *SchemeRequest) BodyBytes() ([]byte, bool) {
+	bb, ok := r.Body.(*bytesBody)
+	if !ok {
+		return nil, false
+	}
+	return bb.b, true
+}
+
+// CountBody counts a body held in memory against the limits on request
+// bodies if the backend left it uncounted (BodyUncounted), as darwin does
+// for POSTs to the bridge's path while BridgeFetch is active, and returns
+// the status to refuse it with, or 0.
+func (r *SchemeRequest) CountBody() int {
+	if !r.BodyUncounted {
+		return 0
+	}
+	r.BodyUncounted = false
+	b, ok := r.BodyBytes()
+	if !ok || r.BodyReservation.size != 0 {
+		return 0
+	}
+	return r.BodyReservation.Reserve(int64(len(b)))
+}
+
+func (*bytesBody) Close() error { return nil }
 
 // SchemeResponder delivers a custom protocol response to the webview.
 type SchemeResponder interface {
@@ -1122,6 +1354,9 @@ const (
 // native item was built from.
 type MenuItem struct {
 	ID             int
+	// Key is the application's MenuItem.ID when set, used to match items
+	// across menu updates without replacing the native items.
+	Key            string
 	Type           MenuItemType
 	Label          string
 	Subtitle       string
@@ -1258,11 +1493,18 @@ type LaterClipboard interface {
 	WriteTextThen(text string, done func(error))
 }
 
+// FileManager selects a file or directory in its parent. It is separate
+// from Shell so apps that bind services only link it when they use it.
+type FileManager interface {
+	ShowItemInFolder(path string)
+	// RevealItem reports the result on the main thread. The path is absolute.
+	RevealItem(path string, done func(error))
+}
+
 // Shell integrates with the desktop environment.
 type Shell interface {
 	OpenExternal(url string) error
 	OpenPath(path string) error
-	ShowItemInFolder(path string)
 	TrashItem(path string) error
 	// TrashItemResult moves the item at path to the trash and returns the
 	// path where it landed inside the trash directory. It is supported on
@@ -1289,6 +1531,21 @@ type Shell interface {
 	// is supported on macOS, Linux and Windows; other platforms return
 	// (Application{}, ErrUnsupported).
 	DefaultApp(url string) (Application, error)
+}
+
+// ProcessLauncher lets a Shell handle process launches itself (the fake
+// records them). Native launchers are functions so an app that never
+// launches a process doesn't link them through its Shell's method set.
+type ProcessLauncher interface {
+	LaunchExecutable(path string, options LaunchOptions) error
+}
+
+// LaunchOptions describes the arguments, environment and working directory
+// of a new process. A nil Env inherits, an empty one starts clean.
+type LaunchOptions struct {
+	Args []string
+	Env  []string
+	Dir  string
 }
 
 // Application is an installed application (Backend.Applications): Path is
@@ -1338,7 +1595,8 @@ type Preferences struct {
 	// has none.
 	Accent Color
 	// ReduceMotion asks for less motion: macOS's Reduce Motion, Windows's
-	// animation effects and GNOME's animations turned off.
+	// animation effects, GNOME's animations turned off and KDE's Instant
+	// animation speed.
 	ReduceMotion bool
 	// ReduceTransparency asks for opaque surfaces in place of translucent
 	// ones: macOS's Reduce Transparency, Windows's transparency effects
@@ -1348,6 +1606,12 @@ type Preferences struct {
 	// HighContrast asks for more contrast: macOS's Increase Contrast,
 	// Windows's contrast themes, the desktop portal's higher contrast.
 	HighContrast bool
+	// AlwaysShowScrollbars reports that the desktop prefers scroll bars to
+	// stay visible rather than hide until scrolling: macOS's "Show scroll
+	// bars: Always" (or an external mouse under "Automatically based on
+	// mouse or trackpad"), Windows's "Always show scrollbars", and Linux's
+	// gtk-overlay-scrolling or GNOME's overlay-scrolling turned off.
+	AlwaysShowScrollbars bool
 	// TextScale is how many times larger than usual text should be, as
 	// Windows's and GNOME's text size settings say; 0 or 1 for usual.
 	TextScale float64
@@ -1359,6 +1623,24 @@ type Preferences struct {
 	// touch screen, and NoAnyHover that none can (hover and any-hover:
 	// none).
 	NoHover, NoAnyHover bool
+	// Touch is the system's thresholds of touch gestures, where it has
+	// its own.
+	Touch TouchConfig
+}
+
+// TouchConfig is the system's thresholds of touch gestures, as Android's
+// ViewConfiguration for the device and the user's settings: zero for
+// MyGo's own.
+type TouchConfig struct {
+	// Slop is how far, in DIPs, a finger moves before it scrolls rather
+	// than presses, and PagingSlop before it turns a pager's page.
+	Slop, PagingSlop float64
+	// LongPress is how long, in milliseconds, a finger stays before it
+	// long-presses.
+	LongPress int
+	// MinFling and MaxFling are the slowest a lifted finger flings, in
+	// DIPs a second, and the fastest.
+	MinFling, MaxFling float64
 }
 
 // PointerAccuracy is how accurately a pointing device points.
@@ -1374,7 +1656,8 @@ const (
 )
 
 // FontRendering is how the desktop's settings say to rasterize text, as
-// GTK's gtk-xft settings: each field is "" for the default, or unknown.
+// GTK has its labels rasterize it: each string is "" for the default, or
+// unknown.
 type FontRendering struct {
 	// Antialias is "none", "gray" or "subpixel".
 	Antialias string
@@ -1383,6 +1666,10 @@ type FontRendering struct {
 	// Subpixels is the order of the screen's subpixels: "rgb", "bgr",
 	// "vrgb" or "vbgr".
 	Subpixels string
+	// HintMetrics fits the metrics of fonts to whole pixels and puts
+	// glyphs on whole pixels, as GTK 3 did; GTK 4 lays text out unhinted
+	// unless its settings say otherwise.
+	HintMetrics bool
 }
 
 // PDFOptions configures Window.PrintToPDF; lengths are in inches.
@@ -1401,8 +1688,9 @@ type Power interface {
 	// sleeping while idle until release is called.
 	KeepAwake(display bool, reason string) (release func())
 	// KeepRunning keeps the system from slowing the app down while none
-	// of its windows shows, as macOS's App Nap does, until release is
-	// called; it leaves the system free to sleep when idle.
+	// of its windows shows, as macOS's App Nap and Windows' power
+	// throttling do, until release is called; it leaves the system free
+	// to sleep when idle.
 	KeepRunning(reason string) (release func())
 	OnBattery() bool
 	IdleTime() time.Duration
@@ -1468,6 +1756,36 @@ type Network interface {
 // no secret for the service and account.
 var ErrSecretNotFound = errors.New("mygo: secret not found")
 
+// ErrSecretCanceled is what Secrets.Secret fails with when the user
+// dismissed the system's prompt of a secret stored with a presence.
+var ErrSecretCanceled = errors.New("mygo: secret: the user canceled")
+
+// ErrSecretInvalidated is what Secrets.Secret fails with when the secret
+// can no longer be read: its presence was SecretPresenceBiometry and the
+// enrolled biometry changed, or, on Android, the screen lock was removed
+// or the item came from another device's backup.
+var ErrSecretInvalidated = errors.New("mygo: secret: no longer readable on this device")
+
+// SecretPresence is who must confirm they are there for a secret to be
+// read (mygo.SecretPresence).
+type SecretPresence int
+
+const (
+	SecretPresenceNone SecretPresence = iota
+	// SecretPresenceUser: biometry or the device's passcode.
+	SecretPresenceUser
+	// SecretPresenceBiometry: biometry as enrolled when the secret was
+	// stored.
+	SecretPresenceBiometry
+)
+
+// SecretOptions is how a secret is stored (mygo.SecretOptions). The core
+// sets ThisDeviceOnly with a presence.
+type SecretOptions struct {
+	ThisDeviceOnly bool
+	Presence       SecretPresence
+}
+
 // Secrets keeps small secrets in the system's credential store: the
 // Keychain on macOS, the Secret Service on Linux (through libsecret) and
 // the Credential Manager on Windows. A secret is identified by a service,
@@ -1477,9 +1795,15 @@ var ErrSecretNotFound = errors.New("mygo: secret not found")
 // and they may block while the system asks the user, e.g. to unlock the
 // keyring: the core never calls them on the main thread of a running app.
 type Secrets interface {
-	SetSecret(service, account string, secret []byte) error
-	// Secret fails with ErrSecretNotFound when there is none.
-	Secret(service, account string) ([]byte, error)
+	// SetSecret replaces what the store has for service and account with a
+	// secret stored as options say, and fails with ErrUnsupported for
+	// options the store can't keep.
+	SetSecret(service, account string, secret []byte, options SecretOptions) error
+	// Secret fails with ErrSecretNotFound when there is none. Reading a
+	// secret stored with a presence shows the system's prompt with prompt,
+	// the reason, or the system's own words when empty, and fails with
+	// ErrSecretCanceled when the user dismisses it.
+	Secret(service, account, prompt string) ([]byte, error)
 	// DeleteSecret succeeds when there is no secret to delete.
 	DeleteSecret(service, account string) error
 }
@@ -1488,18 +1812,47 @@ type Secrets interface {
 type TrayHandler interface {
 	Clicked()
 	RightClicked()
+	// MenuWillOpen is called just before the tray's menu is shown.
+	MenuWillOpen()
 	// AppearanceChanged tells that the bar the icon shows on turned dark
 	// or light.
 	AppearanceChanged()
+	// FileDragOver reports local files entering or leaving the icon when
+	// file drops are enabled (macOS).
+	FileDragOver(over bool)
+	// FilesDropped delivers local file paths dropped onto the icon when
+	// file drops are enabled (macOS).
+	FilesDropped(paths []string)
+	// VisibleChanged tells that the icon became visible or hidden (for
+	// example, when the user ⌘-drags a removable icon out of the macOS
+	// menu bar).
+	VisibleChanged(visible bool)
 }
 
 // Tray is a status bar / notification area icon.
 type Tray interface {
 	// SetID names the icon across launches (macOS's autosave name).
 	SetID(id string)
+	// SetRemovable allows the user to remove the icon from the menu bar
+	// by dragging it out while holding ⌘ (macOS).
+	SetRemovable(on bool)
+	// Visible reports whether the icon is currently shown.
+	Visible() bool
+	// SetVisible shows or hides the icon.
+	SetVisible(visible bool)
 	// Dark reports whether the bar the icon shows on is dark.
 	Dark() bool
 	SetImage(png []byte, template bool) error
+	// SetImageSize replaces the icon with a PNG image at an explicit logical
+	// size in points where supported (macOS); an empty png clears the image.
+	// Platforms without explicit logical sizing fall back to SetImage.
+	SetImageSize(png []byte, template bool, width, height int) error
+	// SetAccessibilityLabel sets the accessibility label describing an
+	// image-only status item (macOS). Other platforms ignore it.
+	SetAccessibilityLabel(label string)
+	// SetFileDropEnabled opts the status icon into native file drops (macOS).
+	// Other platforms ignore it.
+	SetFileDropEnabled(enabled bool)
 	SetTitle(title string)
 	// SetTitleMonospaced draws the title in the system's monospaced font,
 	// every character as wide as the others, where the icon has a title
@@ -1523,6 +1876,9 @@ type Notification struct {
 	Subtitle string
 	Body     string
 	Silent   bool
+	// Level is how much the notification interrupts the user
+	// (mygo.NotificationLevel).
+	Level NotificationLevel
 	// Group gathers the notifications that share it (threadIdentifier on
 	// macOS).
 	Group string
@@ -1531,7 +1887,33 @@ type Notification struct {
 	// it gives one.
 	Image  []byte
 	Sender *NotificationSender
+	// Actions are the notification's buttons, at most 3, each with an ID
+	// and Title of its own (the core checks them).
+	Actions []NotificationAction
 }
+
+// NotificationAction is a button on a notification
+// (mygo.NotificationAction).
+type NotificationAction struct {
+	ID, Title   string
+	Foreground  bool
+	Destructive bool
+}
+
+// NotificationLevel is how much a notification interrupts the user, in
+// the order of mygo.NotificationLevel's constants.
+type NotificationLevel int
+
+const (
+	// NotificationActive shows a banner and plays the sound: the default.
+	NotificationActive NotificationLevel = iota
+	// NotificationPassive goes straight to the notification history, with
+	// no banner and no sound, where the platform can.
+	NotificationPassive
+	// NotificationTimeSensitive breaks through a Focus that allows it
+	// (macOS and iOS, with the entitlement).
+	NotificationTimeSensitive
+)
 
 // NotificationSender describes an incoming direct message's sender.
 type NotificationSender struct {
@@ -1616,10 +1998,11 @@ type BarItem struct {
 }
 
 // NavigationBackend is a Backend with the navigation of phones: a bar of
-// tabs, each showing a window, and stacks of windows pushed over others,
-// both the system's own (UIKit's tab bar and navigation controllers,
-// Android's bottom navigation and toolbars). Backends of desktops have
-// none: the core shows the windows as windows.
+// tabs, each showing a window, stacks of windows pushed over others, and
+// windows presented as native sheets, all the system's own (UIKit's tab
+// bar, navigation controllers and UISheetPresentationController; Android's
+// bottom navigation, toolbars and Material bottom sheets). Backends of
+// desktops have none: the core shows the windows as windows.
 type NavigationBackend interface {
 	// NewTabs shows a bar of tabs at the bottom of the screen, tab i
 	// showing tabs[i].Window, over the windows shown before.
@@ -1629,6 +2012,30 @@ type NavigationBackend interface {
 	PushWindow(parent, child Window, animated bool)
 	// PopWindow takes w out of its stack, back to the window under it.
 	PopWindow(w Window, animated bool)
+	// PresentSheet shows child modally over parent as a native bottom sheet;
+	// h hears when it is dismissed or moved to another detent.
+	PresentSheet(parent, child Window, opts SheetOptions, animated bool, h SheetHandler)
+	// DismissSheet takes a window presented by PresentSheet away.
+	DismissSheet(w Window, animated bool)
+	// SetSheetDetent moves a presented sheet to opts.Detents[index].
+	SetSheetDetent(w Window, index int, animated bool)
+}
+
+// SheetOptions configures NavigationBackend.PresentSheet.
+type SheetOptions struct {
+	// Detents are the heights the sheet rests at, as fractions of the
+	// available height in (0, 1]; the sheet opens at Detents[0].
+	Detents []float64
+	// NoGrabber hides the drag handle at the top of the sheet.
+	NoGrabber bool
+	// NoDismiss prevents user-initiated dismissal (drag, outside tap, back).
+	NoDismiss bool
+	// CornerRadius is the top corner radius in DIPs; 0 uses the system default.
+	CornerRadius float64
+	// UndimmedUpTo leaves the background interactive up to this detent
+	// fraction on iOS (largestUndimmedDetentIdentifier); 0 dims at every
+	// detent.
+	UndimmedUpTo float64
 }
 
 // Tab is a tab of a TabBar.
@@ -1646,6 +2053,7 @@ type Tab struct {
 type TabBar interface {
 	Select(i int)
 	SetBadge(i int, badge string)
+	SetTitle(i int, title string)
 	Close()
 }
 
@@ -1659,4 +2067,24 @@ type TabsHandler interface {
 // window off its stack (the back button, a swipe, Android's back).
 type NavigationHandler interface {
 	Popped()
+}
+
+// SheetHandler is a WindowHandler told of a window presented as a native
+// sheet: when it is dismissed and when the user moves it to another detent.
+type SheetHandler interface {
+	SheetDismissed()
+	SheetDetent(index int)
+}
+
+// ThumbBarHandler is a WindowHandler told that the user clicked a button
+// of its window's thumbnail toolbar, by its ID (Windows).
+type ThumbBarHandler interface {
+	ThumbButtonClicked(id int)
+}
+
+// HotkeyOptions are what desktops that bind an app's global shortcuts
+// (the GlobalShortcuts portal) know of one: Name, the id they keep it by,
+// the accelerator when empty, and Description, what it does.
+type HotkeyOptions struct {
+	Name, Description string
 }

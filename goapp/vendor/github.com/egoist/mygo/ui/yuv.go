@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/egoist/mygo/internal/media"
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/internal/videobridge"
 )
 
 // A YUVImage is a picture in Y′CbCr with its chroma at half the size both
@@ -73,11 +73,11 @@ const (
 // matrix it does not know.
 func (b *Bitmap) UpdateYUV(img *YUVImage) {
 	if b.img.Scene != nil {
-		return // a canvas's: Canvas.Draw draws it
+		return // an effect's layer, which the engine draws
 	}
 	s := img.surface(&b.chroma)
 	w, h := img.Width, img.Height
-	b.showPicture(media.Picture{Surface: s, W: w, H: h, RGBA: func(dst []byte) []byte { return s.RGBA(dst, w, h) }})
+	b.showPicture(VideoPicture{&videobridge.Picture{Surface: s, W: w, H: h, RGBA: func(dst []byte) []byte { return s.RGBA(dst, w, h) }}})
 }
 
 // surface returns the frame of video showing img, NV12's planes as they

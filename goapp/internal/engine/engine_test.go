@@ -23,7 +23,12 @@ func newTestEngine(t *testing.T, date string) *Engine {
 	m.Mode = "live"
 	m.Now = clock(fixedTime)
 	SetClock(func() float64 { return float64(fixedTime.UnixNano()) / 1e9 })
-	t.Cleanup(func() { SetClock(nil) })
+	t.Cleanup(func() {
+		// 不让上一用例的异步池扫描跨过全局时钟的复位。
+		m.CancelPool()
+		m.WaitPool()
+		SetClock(nil)
+	})
 	return m
 }
 

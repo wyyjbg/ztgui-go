@@ -35,8 +35,8 @@
 package netproxy
 
 import (
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -73,6 +73,24 @@ func Proxy(req *http.Request) (*url.URL, error) {
 		}
 	}
 	return cached(req.URL.Scheme, req.URL.Host), nil
+}
+
+// System asks the system's proxy resolver for target, skipping Proxy's
+// check of environment variables. It returns nil for a direct connection,
+// including loopback, or when no resolver answers. A nil target or a URL
+// without a scheme or hostname also returns nil.
+//
+// System shares Proxy's five-second cache by scheme and host (with port).
+// It is safe from any goroutine and may block while the system runs a PAC
+// file.
+func System(target *url.URL) *url.URL {
+	if target == nil || target.Scheme == "" {
+		return nil
+	}
+	if host := target.Hostname(); host == "" || isLoopback(host) {
+		return nil
+	}
+	return cached(target.Scheme, target.Host)
 }
 
 var transport lazy[*http.Transport]
@@ -113,6 +131,7 @@ type cacheEntry struct {
 // cached returns the system's proxy for scheme and host (with its port),
 // asking the system when the last answer is older than ttl.
 func cached(scheme, host string) *url.URL {
+	scheme = strings.ToLower(scheme)
 	key := scheme + "://" + host
 	t := now()
 	cache.Lock()
@@ -135,10 +154,10 @@ func cached(scheme, host string) *url.URL {
 }
 
 func isLoopback(host string) bool {
-	host = strings.ToLower(host)
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.WithZone("").Unmap().IsLoopback()
 }

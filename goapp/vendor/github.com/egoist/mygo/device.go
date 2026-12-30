@@ -1,8 +1,12 @@
 package mygo
 
 import (
-	"errors"
+	"net/url"
+	"strings"
+	"sync"
+	"unicode"
 
+	"github.com/egoist/mygo/internal/mobile/share"
 	"github.com/egoist/mygo/internal/platform"
 )
 
@@ -118,34 +122,55 @@ func SetOrientations(o Orientation) {
 	})
 }
 
-// ShareOptions is what Share shares: text, a link and files, any of them.
-type ShareOptions struct {
+// IncomingShare is the text or link Android sent to [Application.OnOpenShare].
+type IncomingShare struct {
+	// Text is the original text, including any link in it.
 	Text string
-	URL  string
-	// Files are paths the app can read.
-	Files []string
-	// X and Y are where in the window in front the sheet comes from, as what
-	// was tapped: an iPad's sheet points at it.
-	X, Y float64
+	// URL is the shared HTTP or HTTPS link, or Text trimmed of surrounding
+	// space if the whole text is such a link.
+	URL string
 }
 
-// Share shows the system's share sheet: UIActivityViewController on iOS, and
-// the chooser of ACTION_SEND on Android. It returns once the sheet shows;
-// desktops report errors.ErrUnsupported.
-func Share(o ShareOptions) error {
-	needsApp("Share")
-	ch := make(chan error, 1)
-	if !postMain(func() {
-		d, ok := device()
-		if !ok {
-			deliver(ch, error(errors.ErrUnsupported))
-			return
-		}
-		d.Share(platform.ShareRequest{Text: o.Text, URL: o.URL, Paths: o.Files, X: o.X, Y: o.Y}, func(err error) { deliver(ch, err) })
-	}) {
-		return errLoopStopped
+var openShares struct {
+	once sync.Once
+	listeners[func(IncomingShare)]
+}
+
+// OnOpenShare receives text and links shared with the app on Android.
+// Set android.receiveSharedText to appear in the Share sheet for text/plain.
+// Register before Run to receive a share that launched the app, even
+// while a ready callback runs a dialog. Each distinct nonblank text in
+// a share arrives once, followed by any remaining links. Attached files
+// reach [Application.OnOpenFile] separately.
+func (a *Application) OnOpenShare(fn func(IncomingShare)) (off func()) {
+	off = openShares.add(fn, false)
+	openShares.once.Do(func() {
+		share.Listen(openShare)
+	})
+	return off
+}
+
+func openShare(text, rawURL string) {
+	link := sharedLink(rawURL)
+	if link == "" {
+		link = sharedLink(text)
 	}
-	return await(ch)
+	if link != "" || strings.TrimSpace(text) != "" {
+		fire1(&openShares.listeners, IncomingShare{Text: text, URL: link})
+	}
+}
+
+// A link in a sentence stays text. Only a complete web URL is also a link.
+func sharedLink(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.IndexFunc(s, unicode.IsSpace) >= 0 {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+	return s
 }
 
 // BatteryStatus is the state of a device's battery.

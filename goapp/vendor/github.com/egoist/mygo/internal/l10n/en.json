@@ -8,6 +8,27 @@
   "@nextMonth": {
     "description": "Labels the button of a calendar that shows the next month."
   },
+  "selectedRange": "Selected range: {range}",
+  "@selectedRange": {
+    "description": "What screen readers read as the user picks a range of days in a calendar, as in \"Selected range: Oct 3 – 10, 2026\".",
+    "placeholders": {
+      "range": {
+        "type": "String"
+      }
+    }
+  },
+  "rangeStartPrompt": "Choose the first day of the range",
+  "@rangeStartPrompt": {
+    "description": "Describes the days of a range calendar to screen readers before a range is begun."
+  },
+  "rangeEndPrompt": "Choose the last day of the range",
+  "@rangeEndPrompt": {
+    "description": "Describes the days of a range calendar to screen readers once the first day of a range is picked."
+  },
+  "chooseDates": "Choose dates",
+  "@chooseDates": {
+    "description": "What a date range field shows while it has no range."
+  },
   "undo": "Undo",
   "@undo": {
     "description": "An item of the menu of a text field."
@@ -44,6 +65,23 @@
   "@clear": {
     "description": "Labels the button that clears a search field."
   },
+  "recordShortcut": "Record Shortcut",
+  "@recordShortcut": {
+    "description": "What a shortcut recorder, the field where the user sets a keyboard shortcut, shows while it holds none."
+  },
+  "pressShortcut": "Press Shortcut",
+  "@pressShortcut": {
+    "description": "What a shortcut recorder shows, and screen readers say, while it waits for the user to press the keys of a shortcut."
+  },
+  "shortcutUsedByMenu": "Used by “{item}”",
+  "@shortcutUsedByMenu": {
+    "description": "What a shortcut recorder shows when the shortcut pressed is the shortcut of an item of the app's menus, which it refuses, as in \"Used by “Quit”\". Short: it shows in the field.",
+    "placeholders": {
+      "item": {
+        "type": "String"
+      }
+    }
+  },
   "removeToken": "Remove {token}",
   "@removeToken": {
     "description": "Labels the button that removes a token of a token field, as in \"Remove Ada\".",
@@ -57,9 +95,33 @@
   "@saturation": {
     "description": "Labels the area of a color picker that sets the saturation and the brightness."
   },
+  "hue": "Hue",
+  "@hue": {
+    "description": "Labels the slider of a color picker that sets the hue."
+  },
+  "opacity": "Opacity",
+  "@opacity": {
+    "description": "Labels the slider of a color picker that sets how opaque the color is."
+  },
   "hex": "Hex",
   "@hex": {
     "description": "Labels the field of a color picker that holds the color as hexadecimal."
+  },
+  "decrease": "Decrease",
+  "@decrease": {
+    "description": "Labels the button of a number field, shown as a minus sign, that steps its value down."
+  },
+  "increase": "Increase",
+  "@increase": {
+    "description": "Labels the button of a number field, shown as a plus sign, that steps its value up."
+  },
+  "decrement": "Decrement",
+  "@decrement": {
+    "description": "Labels the down arrow of a stepper, the pair of small arrows beside a field, which steps its value down."
+  },
+  "increment": "Increment",
+  "@increment": {
+    "description": "Labels the up arrow of a stepper, the pair of small arrows beside a field, which steps its value up."
   },
   "divider": "Divider",
   "@divider": {
@@ -659,6 +721,26 @@
   "@dayPeriod": {
     "description": "Names the part of a time field that says AM or PM to assistive technology, after the field's label."
   },
+  "hour": "Hour",
+  "@hour": {
+    "description": "Names the wheel of a phone's date or time picker that chooses the hour, to assistive technology."
+  },
+  "minute": "Minute",
+  "@minute": {
+    "description": "Names the wheel of a phone's date or time picker that chooses the minute, to assistive technology."
+  },
+  "month": "Month",
+  "@month": {
+    "description": "Names the wheel of a phone's date or time picker that chooses the month, to assistive technology."
+  },
+  "day": "Day",
+  "@day": {
+    "description": "Names the wheel of a phone's date or time picker that chooses the day of the month, to assistive technology."
+  },
+  "year": "Year",
+  "@year": {
+    "description": "Names the wheel of a phone's date or time picker that chooses the year, to assistive technology."
+  },
   "richText": "Rich text",
   "@richText": {
     "description": "Names a rich text editor to assistive technology when the app gives it no label."
@@ -671,9 +753,17 @@
   "@copied": {
     "description": "What the copy button of a code block of Markdown says once it copied the code."
   },
+  "frontMatter": "Front matter",
+  "@frontMatter": {
+    "description": "Names the collapsible block of a view of Markdown that holds a document's front matter, the metadata at its start."
+  },
   "copyAsMarkdown": "Copy as Markdown",
   "@copyAsMarkdown": {
     "description": "An item of the menu of a view of Markdown."
+  },
+  "footnoteBack": "Return to footnote reference",
+  "@footnoteBack": {
+    "description": "Names the link in a Markdown footnote that returns to the place the reader followed it from."
   },
   "image": "Image",
   "@image": {
@@ -900,6 +990,14 @@
   "@selectFolder": {
     "description": "The title of the dialog that chooses a folder."
   },
+  "notAFolder": "This location can’t be chosen. Choose a folder instead.",
+  "@notAFolder": {
+    "description": "What the dialog that chooses a folder says on Windows, staying open, when the user chooses a place that is not a folder of a disk or a network share, as This PC."
+  },
+  "terminal": "Terminal",
+  "@terminal": {
+    "description": "Names a terminal to assistive technology when the app gives it no label."
+  },
   "clearTerminal": "Clear",
   "@clearTerminal": {
     "description": "An item of a terminal's menu, which clears the lines scrolled out of view and the screen above the prompt, as Command-K does."
@@ -955,13 +1053,53 @@
       }
     }
   },
+  "codeDigits": "{n}-digit code",
+  "@codeDigits": {
+    "description": "What a one-time code input of n boxes taking digits says while empty, and its name when the app gives none, as \"6-digit code\".",
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
+  "codeCharacters": "{n}-character code",
+  "@codeCharacters": {
+    "description": "What a one-time code input of n boxes taking letters and digits says while empty, and its name when the app gives none, as \"8-character code\".",
+    "placeholders": {
+      "n": {
+        "type": "int"
+      }
+    }
+  },
   "desktopShortcut": "Create a desktop shortcut",
   "@desktopShortcut": {
     "description": "Labels the check box on the finish page of an app's Windows installer, which puts a shortcut to the app on the desktop."
   },
+  "installerAppRunning": "{app} is running. Close it to continue?",
+  "@installerAppRunning": {
+    "description": "Asks the user whether the Windows installer or uninstaller may close the running app before replacing or removing its files.",
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
+  "installerAppStillRunning": "{app} is still running. Quit it, then try again.",
+  "@installerAppStillRunning": {
+    "description": "Shown by the Windows installer or uninstaller when the running app did not close.",
+    "placeholders": {
+      "app": {
+        "type": "String"
+      }
+    }
+  },
   "selected": "selected",
   "@selected": {
     "description": "What VoiceOver reads after the name of a cell of a grid that is chosen, as a calendar's day picked, where it reads no chosen state of cells itself."
+  },
+  "listSeparator": ", ",
+  "@listSeparator": {
+    "description": "Joins the items of a list shown on one line, as the choices of a select that takes several: \"Bug, Docs, Feature\". Keep its spaces."
   },
   "permissionAccessibility": "Accessibility",
   "@permissionAccessibility": {
@@ -1030,5 +1168,98 @@
   "guideDragHint": "Drag",
   "@guideDragHint": {
     "description": "The small hint label on the app card of the permissionflow Guide panel, next to the hand icon, telling the user to drag the app."
+  },
+  "undoStep": "{step, select, typing {Typing} paste {Paste} cut {Cut} deleteLines {Delete Lines} moveLines {Move Lines} duplicate {Duplicate} indent {Indent} comment {Comment} joinLines {Join Lines} transpose {Transpose} sortLines {Sort Lines} changeCase {Change Case} trimWhitespace {Trim Whitespace} replace {Replace} replaceAll {Replace All} revert {Revert} completion {Completion} snippet {Snippet} format {Format} link {Link} other {}}",
+  "@undoStep": {
+    "description": "What a step of undo in a code editor did, as an Edit menu shows it after \"Undo\" or \"Redo\" (\"Undo Typing\"), like NSUndoManager's action names: typing, pasting, moving lines, replacing found text, accepting a completion, formatting rich text, setting a link, and so on.",
+    "placeholders": {
+      "step": {
+        "type": "String"
+      }
+    }
+  },
+  "toggleSwitch": "toggle switch",
+  "@toggleSwitch": {
+    "description": "What screen readers on Windows read as the role of a switch, which UI Automation has no control type of its own for."
+  },
+  "menuButton": "menu button",
+  "@menuButton": {
+    "description": "What screen readers on Windows read as the role of a button that opens a menu."
+  },
+  "radioGroup": "radio group",
+  "@radioGroup": {
+    "description": "What screen readers on Windows read as the role of a group of radio buttons."
+  },
+  "dialog": "dialog",
+  "@dialog": {
+    "description": "What screen readers on Windows read as the role of a dialog."
+  },
+  "alertDialog": "alert dialog",
+  "@alertDialog": {
+    "description": "What screen readers on Windows read as the role of a dialog that interrupts with something important."
+  },
+  "popup": "popup",
+  "@popup": {
+    "description": "What screen readers on Windows read as the role of a popup over the content."
+  },
+  "heading": "heading",
+  "@heading": {
+    "description": "What screen readers on Windows read as the role of a heading."
+  },
+  "region": "region",
+  "@region": {
+    "description": "What screen readers on Windows read as the role of a region, a landmark with a name."
+  },
+  "log": "log",
+  "@log": {
+    "description": "What screen readers on Windows read as the role of a log, a live region whose new content is read as it is added."
+  },
+  "timer": "timer",
+  "@timer": {
+    "description": "What screen readers on Windows read as the role of a timer, a live region of the time passed."
+  },
+  "alert": "alert",
+  "@alert": {
+    "description": "What screen readers on Windows read as the role of an alert, a live region read at once."
+  },
+  "article": "article",
+  "@article": {
+    "description": "What screen readers on Windows read as the role of an article, a self-contained piece of content."
+  },
+  "deletion": "deletion",
+  "@deletion": {
+    "description": "What screen readers on Windows read as the role of content removed from a document."
+  },
+  "insertion": "insertion",
+  "@insertion": {
+    "description": "What screen readers on Windows read as the role of content added to a document."
+  },
+  "rowHeader": "row header",
+  "@rowHeader": {
+    "description": "What screen readers on Windows read as the role of a table's row header."
+  },
+  "tabPanel": "tab panel",
+  "@tabPanel": {
+    "description": "What screen readers on Windows read as the role of the content a tab shows."
+  },
+  "main": "main",
+  "@main": {
+    "description": "What screen readers on Windows read as the main landmark, the window's main content."
+  },
+  "banner": "banner",
+  "@banner": {
+    "description": "What screen readers on Windows read as the banner landmark, a page's header."
+  },
+  "contentInfo": "content information",
+  "@contentInfo": {
+    "description": "What screen readers on Windows read as the content information landmark, a page's footer."
+  },
+  "complementary": "complementary",
+  "@complementary": {
+    "description": "What screen readers on Windows read as the complementary landmark, an aside."
+  },
+  "searchBox": "search box",
+  "@searchBox": {
+    "description": "What screen readers on Windows read as the role of a text field for searching."
   }
 }

@@ -1,16 +1,12 @@
 package uiapp
 
-// theme_test.go —— 钉住两件事：
-//  1. 主题**每一帧都要重新染**（MyGo 的 Theme() 是「本帧的主题」，帧首重置回系统外观）；
-//  2. 我们染出来的窗口底色就是 style.css:2 那个 #12151a，不是「大概的深色」。
-//
-// 第 1 条是真出过的事：只在第一帧 SetTheme，窗口第二帧起就变回白底，
-// 而日志、状态条、表头全都正常 —— 只有整窗底色出卖了它。
+// 主题只在挂载时设置一次。后续多帧必须保持同样的背景色。
 
 import (
 	"image"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -31,14 +27,14 @@ func cornerBG(img image.Image) (int, int, int) {
 }
 
 func TestBrandThemeAppliesEveryFrame(t *testing.T) {
-	frames := 0
-	tt := ui.NewTester(func(c *ui.Context) {
-		frames++
-		// 与 view.go 一样：**每帧**先染主题，再建根容器
-		applyBrandTheme(c)
-		t := c.Theme()
-		ui.Column(c).Fill().Background(t.Background).Children(func() {
-			ui.Text(c, "第二帧也必须是深色")
+	mounts := 0
+	tt := ui.NewTester(func() {
+		mounts++
+		// 与 view.go 一样：挂载时先设置主题，再建根容器
+		applyBrandTheme()
+
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).Children(func() {
+			ui.Text("第二帧也必须是深色")
 		})
 	}, 420, 260)
 
@@ -51,8 +47,8 @@ func TestBrandThemeAppliesEveryFrame(t *testing.T) {
 			t.Fatalf("第 %d 帧底色不是品牌深色：=#%02x%02x%02x —— 主题只在某些帧生效", i, r, g, b)
 		}
 	}
-	if frames < 3 {
-		t.Fatalf("只走了 %d 帧，测不出「第二帧打回浅色」这种病", frames)
+	if mounts != 1 {
+		t.Fatalf("三帧应只挂载一次，实际挂载 %d 次", mounts)
 	}
 }
 
@@ -61,7 +57,7 @@ func TestBrandThemeAppliesEveryFrame(t *testing.T) {
 func TestBrandColorsMatchStyleCSS(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		got  ui.Color
+		got  s.Color
 		want string
 	}{
 		{"--bg", ColBG, "#12151a"},

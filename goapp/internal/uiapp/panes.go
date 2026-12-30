@@ -10,6 +10,7 @@ package uiapp
 import (
 	"fmt"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"dingpan/internal/present"
@@ -17,7 +18,7 @@ import (
 
 // legendItem 图例一小格：色块 + 标签（tooltip 抄旧口 index.html:59-61 的 title，一个字没改）。
 type legendItem struct {
-	col   ui.Color
+	col   s.Color
 	label string
 	tip   string
 }
@@ -26,18 +27,18 @@ type legendItem struct {
 // meta 由调用方给：涨停页是「N 只」，相位页是「周期 20261130（20 个交易日）· 44 个概念」。
 // tail 是跟在图例后面的那截纯文字（相位页的 `!=背离`，index.html:111 末尾的 `<b>!</b>=背离`）——
 // 必须和图例同排：第一版把它写在 legendLine 外面，结果它掉到下一行，看着像另一句说明。
-func legendLine(c *ui.Context, meta string, items []legendItem, tail string) {
-	t := c.Theme()
-	ui.Row(c).Gap(10).Padding(4, 6).Shrink(0).Children(func() {
-		ui.Text(c, meta).TextColor(t.TextMuted).FontSize(12)
-		ui.Row(c).Grow(1) // 占位：把后面的图例推到最右
+func legendLine(meta string, items []legendItem, tail string) {
+	ui.Row().Style(s.Gap(10), s.Padding(4, 6), s.NoShrink(true)).Children(func() {
+		ui.Text(meta).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
+		ui.Row().Style(s.Grow(1)) // 占位：把后面的图例推到最右
 		for _, it := range items {
-			ui.Row(c).Gap(4).Shrink(0).Children(func() {
+			ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
 				// **色块与标签都必须 Shrink(0)**：默认可以被挤，于是行一窄，9 DIP 的方块就被压成
 				// 一两个 DIP（headless 像素测试实测过：三个图例里中间那个只剩 13 个像素）。
 				// 图例被挤 = 读不懂红底，比少一行文字更糟。
-				box := ui.Box(c).Size(9, 9).Radius(2).Shrink(0).Background(it.col)
-				txt := ui.Text(c, it.label).TextColor(t.TextMuted).FontSize(12).SingleLine().Shrink(0)
+
+				box := ui.Box().Style(s.Width(9), s.Height(9), s.Radius(2), s.NoShrink(true), s.Background(it.col))
+				txt := ui.Text(it.label).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12), s.SingleLine(true), s.NoShrink(true))
 				if it.tip != "" {
 					// 旧口把判据写在 title 里（「现价=涨停价且卖一无量」这类），
 					// 现场要能问到，否则三色块就是三个猜谜。
@@ -47,7 +48,7 @@ func legendLine(c *ui.Context, meta string, items []legendItem, tail string) {
 			})
 		}
 		if tail != "" {
-			ui.Text(c, tail).TextColor(t.Text).FontSize(12).SingleLine().Shrink(0)
+			ui.Text(tail).Style(s.TextColor(s.Palette.Text), s.FontSize(12), s.SingleLine(true), s.NoShrink(true))
 		}
 	})
 }
@@ -55,8 +56,8 @@ func legendLine(c *ui.Context, meta string, items []legendItem, tail string) {
 // rowLegend 涨停列表页头：「N 只」+ 封板/触板·炸板/跌回。
 // N 用**渲染出来的行数**（与状态条那个「行 N」同口径，见 uiRuntime.presentBits 的注释），
 // 三色取自 style.css:46（注意 `.k.fall` 是 #8a6f4a，与文字色的 #c08a5a 不是一个值）。
-func (u *uiRuntime) rowLegend(c *ui.Context) {
-	legendLine(c, fmt.Sprintf("%d 只", u.m.grid.Visible()), []legendItem{
+func (u *uiRuntime) rowLegend() {
+	legendLine(fmt.Sprintf("%d 只", u.m.grid.Visible()), []legendItem{
 		{LegSealed, "封板", "现价=涨停价且卖一无量"},
 		{LegTouch, "触板/炸板", "现价仍在涨停价上、但卖一有量：曾封过=炸板，从未封住=触板"},
 		{LegFall, "跌回", "现价跌破涨停价：曾封过=跌回，从未封住=触板回落"},
@@ -77,8 +78,8 @@ func phaseMetaText(m *Model) string {
 }
 
 // phaseLegend 周期相位页头：meta 句子 + S1/S2/S3/S4/S9 色块 + 「!=背离」。
-func (u *uiRuntime) phaseLegend(c *ui.Context) {
-	legendLine(c, phaseMetaText(u.m), []legendItem{
+func (u *uiRuntime) phaseLegend() {
+	legendLine(phaseMetaText(u.m), []legendItem{
 		{LegS1, "S1 一致", ""},
 		{LegS2, "S2 分歧", ""},
 		{LegS3, "S3 承接修复", ""},

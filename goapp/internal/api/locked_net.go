@@ -1,20 +1,12 @@
 package api
 
-// ---------------------------------------------------------------------------
-// locked_net.go —— **一条会话、一把锁**（复盘 §7-C2）
-//
-// 引擎那侧的 7709 流量走 `engine.TDXSource`（内部有互斥锁，见 internal/engine/bars.go:147-156），
-// 但周期快照、板块绑定（BlockTrend/BlockMinute）、`ChartDay` 以前都是直接拿 `s.cli` 裸发，
-// 只被另一把 `trendNetMu` 保护 —— 而 `tdx.Client` 的注释写得很清楚：「非并发安全」。
-// 现场症状就是日志里反复出现的「候选扫描不完整：tdx: 响应体不完整 / 响应头不完整」。
-//
-// 这一层把上面那些路径全部并到 TDXSource 的同一把锁上。指数解包（0x052d 响应里那 4 个
-// 涨跌家数字节）由 `engine.IsIndexBarCode` 判：`88xxxx` / `399xxx` / 沪市 `000xxx` ——
-// 与这些调用点原先显式传 `index=true` 的结果一致（周期快照取 000001、板块取 880xxx 都覆盖到了）。
-// ---------------------------------------------------------------------------
+// 各页读取复用串行化的行情源。主连接失效时单独建立只读连接，
+// 不在界面线程替换扫描器使用的客户端，也不依赖下一轮五档扫描恢复。
 
 import (
 	"fmt"
+	"strconv"
+	"time"
 
 	"dingpan/internal/engine"
 	"dingpan/internal/tdx"
@@ -33,26 +25,104 @@ func (s *EngineSource) src() (engine.Source, bool) {
 	return s.eng.Src, true
 }
 
-// srcBars 走 TDXSource 的 0x052d（自动判指数解包）。
+// 调用方持有 paneMu。
+func (s *EngineSource) dropPaneSpare() {
+	if s.paneSpare != nil {
+		_ = s.paneSpare.Close()
+		s.paneSpare = nil
+	}
+}
+
+// paneRead 只在传输失败时重试一次。正常的空结果（例如停牌）不会触发换站。
+// 多个页面同时失败也只拨一条连接，整站断网时限制重拨频率。
+func paneRead[T any](s *EngineSource, op string, read func(engine.Source) ([]T, error)) ([]T, error) {
+	s.paneMu.Lock()
+	defer s.paneMu.Unlock()
+	if s.closed {
+		return nil, fmt.Errorf("行情连接已关闭")
+	}
+	s.mu.Lock()
+	eng, cli := s.eng, s.cli
+	var src engine.Source
+	if eng != nil {
+		src = eng.Src
+	}
+	s.mu.Unlock()
+	if src == nil {
+		return nil, fmt.Errorf("未连接行情站")
+	}
+	if s.paneOwner != eng {
+		s.dropPaneSpare()
+		s.paneOwner = eng
+		s.paneRetryAt = time.Time{}
+	}
+	if s.paneSpare != nil {
+		src = s.paneSpare
+	}
+	rows, err := read(src)
+	if err == nil {
+		return rows, nil
+	}
+	if _, ok := src.(*engine.TDXSource); !ok {
+		return nil, err
+	}
+	s.dropPaneSpare()
+	if time.Now().Before(s.paneRetryAt) {
+		return nil, err
+	}
+	s.logf("图表 %s 请求失败（%v），尝试独立连接", op, err)
+	c, err := s.dialPane(cli)
+	if c != nil && err == nil {
+		s.paneSpare = engine.NewTDXSource(c)
+		rows, err = read(s.paneSpare)
+		if err == nil {
+			s.logf("图表独立连接恢复，%s 返回 %d 条", op, len(rows))
+			return rows, nil
+		}
+		s.dropPaneSpare()
+	}
+	if err == nil {
+		err = fmt.Errorf("未获得可用连接")
+	}
+	s.paneRetryAt = time.Now().Add(10 * time.Second)
+	s.logf("图表 %s 重试失败（%v），10 秒后可重连", op, err)
+	return nil, err
+}
+
+func (s *EngineSource) dialPane(main *tdx.Client) (*tdx.Client, error) {
+	if s.dial == nil && main != nil && main.Host != "" {
+		c, err := tdx.Dial(main.Host, strconv.Itoa(main.Port), 4*time.Second)
+		if err == nil || s.cfg.Host != "" {
+			return c, err
+		}
+	}
+	return s.dialNow()
+}
+
+type chartSource struct {
+	engine.Source
+	s *EngineSource
+}
+
+func (c chartSource) Bars(market int, code string, category, start, count int) ([]tdx.Bar, error) {
+	return c.s.srcBars(market, code, category, start, count)
+}
+func (c chartSource) MinuteAt(market int, code string, date int) ([]tdx.MinutePoint, error) {
+	return c.s.srcMinute(market, code, date)
+}
+
 func (s *EngineSource) srcBars(market int, code string, category, start, count int) ([]tdx.Bar, error) {
-	src, ok := s.src()
-	if !ok {
-		return nil, fmt.Errorf("未连接行情站")
-	}
-	return src.Bars(market, code, category, start, count)
+	return paneRead(s, "日K "+code, func(src engine.Source) ([]tdx.Bar, error) {
+		return src.Bars(market, code, category, start, count)
+	})
 }
 
-// srcMinute 走 TDXSource 的 0x0fb4。
 func (s *EngineSource) srcMinute(market int, code string, date int) ([]tdx.MinutePoint, error) {
-	src, ok := s.src()
-	if !ok {
-		return nil, fmt.Errorf("未连接行情站")
-	}
-	return src.MinuteAt(market, code, date)
+	return paneRead(s, "分时 "+code, func(src engine.Source) ([]tdx.MinutePoint, error) {
+		return src.MinuteAt(market, code, date)
+	})
 }
 
-// lockedBarsClient 给 internal/trend 用的加锁客户端（形状 = trend.BarsClient）。
-// 传进来的 `index` 参数被忽略：解包与否一律按 IsIndexBarCode 判，避免调用点各写各的。
 type lockedBarsClient struct{ s *EngineSource }
 
 func (c lockedBarsClient) Bars(market int, code string, category, start, count int, index *bool) ([]tdx.Bar, error) {
@@ -66,11 +136,9 @@ func (c lockedBarsClient) MinuteAt(market int, code string, date int) ([]tdx.Min
 // DayBar 0x0fb5 单页。trend 的 `FillOnline`（本机日线 + 分笔补根）已在 §12 的取数清理里撤掉，
 // 生产路径不会走到这里；留个明确错误，别让人以为还能用。
 func (c lockedBarsClient) DayBar(market int, code string, date, maxRows int) (*tdx.BarOHLC, error) {
-	src, ok := c.s.src()
-	if !ok {
-		return nil, fmt.Errorf("未连接行情站")
-	}
-	tk, err := src.HistoryTicks(market, code, date, maxRows)
+	tk, err := paneRead(c.s, "逐笔 "+code, func(src engine.Source) ([]tdx.Tick, error) {
+		return src.HistoryTicks(market, code, date, maxRows)
+	})
 	if err != nil || len(tk) == 0 {
 		return nil, fmt.Errorf("没有逐笔")
 	}

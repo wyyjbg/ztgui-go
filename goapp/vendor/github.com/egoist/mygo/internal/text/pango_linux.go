@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64) && !android
+//go:build linux && !android && (amd64 || arm64 || loong64) && !android
 
 package text
 
@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"log"
 	"math"
 	"os"
@@ -61,6 +62,7 @@ const (
 	cairoHintStyleSlight       = 2
 	cairoHintStyleMedium       = 3
 	cairoHintStyleFull         = 4
+	cairoHintMetricsOff        = 1
 	cairoHintMetricsOn         = 2
 	cairoStatusSuccess         = 0
 	fcResultMatch              = 0
@@ -94,6 +96,8 @@ type (
 		shapeEngine, langEngine  uintptr
 		font                     uintptr
 		level                    uint8
+		_                        [3]uint8 // gravity, flags, script
+		language                 uintptr
 	}
 	pangoGlyphString struct {
 		numGlyphs   int32
@@ -106,7 +110,9 @@ type (
 		attr                    uint32
 	}
 	cairoMatrix struct{ xx, yx, xy, yy, x0, y0 float64 }
-	cairoGlyph  struct {
+	// fcMatrix is fontconfig's FcMatrix.
+	fcMatrix   struct{ xx, xy, yx, yy float64 }
+	cairoGlyph struct {
 		index uint64
 		x, y  float64
 	}
@@ -121,8 +127,8 @@ type (
 )
 
 var pangoLib struct {
-	gObjectRef        func(obj uintptr) uintptr
-	gObjectUnref      func(obj uintptr)
+	gObjectRef        uintptr
+	gObjectUnref      uintptr
 	gObjectGetPointer func(object uintptr, name string, value *uintptr, end uintptr)
 	gFree             func(p uintptr)
 
@@ -134,14 +140,20 @@ var pangoLib struct {
 	fontMapCreateContext      func(fontMap uintptr) uintptr
 	fontMapLoadFont           func(fontMap, context, desc uintptr) uintptr
 	contextSetFontOptions     func(context, options uintptr)
-	contextSetBaseDir         func(context uintptr, dir int32)
+	contextSetBaseDir         uintptr
 	contextSetRoundPositions  func(context uintptr, round int32)
 	fontGetScaledFont         func(font uintptr) uintptr
 	fontGetMetrics            func(font, language uintptr) uintptr
 	fontDescribeAbsolute      func(font uintptr) uintptr
-	fontGetHBFont             func(font uintptr) uintptr
-	hbNominalGlyph            func(font uintptr, r rune, glyph *uint32) int32
-	hbGlyphHAdvance           func(font uintptr, glyph uint32) int32
+	fontGetHBFont             uintptr
+	hbNominalGlyph            uintptr
+	hbGlyphHAdvance           uintptr
+	hbMetrics                 uintptr
+	hbMetricsExact            bool
+	hbFontGetFace             uintptr
+	hbFaceReferenceTable      uintptr
+	hbBlobGetData             func(blob uintptr, length *uint32) *byte
+	hbBlobDestroy             uintptr
 	metricsGetAscent          func(metrics uintptr) int32
 	metricsGetUnderlinePos    func(metrics uintptr) int32
 	metricsGetUnderlineThick  func(metrics uintptr) int32
@@ -158,19 +170,20 @@ var pangoLib struct {
 	descSetStyle              func(desc uintptr, style int32)
 	descSetAbsoluteSize       func(desc uintptr, size float64)
 	descGetSize               func(desc uintptr) int32
-	layoutNew                 func(context uintptr) uintptr
-	layoutSetText             func(layout uintptr, text *byte, length int32)
-	layoutSetFontDescription  func(layout, desc uintptr)
-	layoutSetWidth            func(layout uintptr, width int32)
-	layoutSetWrap             func(layout uintptr, wrap int32)
-	layoutSetAutoDir          func(layout uintptr, auto int32)
-	layoutSetTabs             func(layout, tabs uintptr)
+	layoutNew                 uintptr
+	layoutContextChanged      uintptr
+	layoutSetText             uintptr
+	layoutSetFontDescription  uintptr
+	layoutSetWidth            uintptr
+	layoutSetWrap             uintptr
+	layoutSetAutoDir          uintptr
+	layoutSetTabs             uintptr
 	tabArrayNew               func(size, pixels int32) uintptr
 	tabArraySetTab            func(tabs uintptr, index, align, location int32)
 	tabArrayFree              func(tabs uintptr)
-	layoutGetLineCount        func(layout uintptr) int32
-	layoutGetLineReadonly     func(layout uintptr, line int32) *pangoLayoutLine
-	layoutSetAttributes       func(layout, attrs uintptr)
+	layoutGetLineCount        uintptr
+	layoutGetLineReadonly     uintptr
+	layoutSetAttributes       uintptr
 	attrListNew               func() uintptr
 	attrListUnref             func(list uintptr)
 	attrListInsert            func(list, attr uintptr)
@@ -225,6 +238,7 @@ var pangoLib struct {
 	fcPatternDel              func(pattern uintptr, object string) int32
 	fcFontSetAdd              func(set *fcFontSet, pattern uintptr) int32
 	fcPatternGetLangSet       func(pattern uintptr, object string, n int32, out *uintptr) int32
+	fcPatternGetMatrix        func(pattern uintptr, object string, n int32, out **fcMatrix) int32
 	fcLangSetHasLang          func(langs uintptr, lang string) int32
 	fcConfigSubstitute        func(config, pattern uintptr, kind int32) int32
 	fcDefaultSubstitute       func(pattern uintptr)
@@ -264,18 +278,26 @@ func loadPango() error {
 		return err
 	}
 	var missing []string
-	bind := func(lib uintptr, fn any, name string) {
-		sym, err := purego.Dlsym(lib, name)
-		if err != nil || sym == 0 {
+	sym := func(lib uintptr, dst *uintptr, name string) {
+		p, err := purego.Dlsym(lib, name)
+		if err != nil || p == 0 {
 			missing = append(missing, name)
 			return
 		}
-		purego.RegisterFunc(fn, sym)
+		*dst = p
+	}
+	bind := func(lib uintptr, fn any, name string) {
+		p, err := purego.Dlsym(lib, name)
+		if err != nil || p == 0 {
+			missing = append(missing, name)
+			return
+		}
+		purego.RegisterFunc(fn, p)
 	}
 	l := &pangoLib
-	bind(gobject, &l.gObjectRef, "g_object_ref")
+	sym(gobject, &l.gObjectRef, "g_object_ref")
 	bind(gobject, &l.gObjectGetPointer, "g_object_get")
-	bind(gobject, &l.gObjectUnref, "g_object_unref")
+	sym(gobject, &l.gObjectUnref, "g_object_unref")
 	bind(glib, &l.gFree, "g_free")
 	bind(pango, &l.fontMapListFamilies, "pango_font_map_list_families")
 	bind(pango, &l.fontFamilyGetName, "pango_font_family_get_name")
@@ -285,7 +307,7 @@ func loadPango() error {
 	bind(pangocairo, &l.fontGetScaledFont, "pango_cairo_font_get_scaled_font")
 	bind(pango, &l.fontMapCreateContext, "pango_font_map_create_context")
 	bind(pango, &l.fontMapLoadFont, "pango_font_map_load_font")
-	bind(pango, &l.contextSetBaseDir, "pango_context_set_base_dir")
+	sym(pango, &l.contextSetBaseDir, "pango_context_set_base_dir")
 	bind(pango, &l.fontGetMetrics, "pango_font_get_metrics")
 	bind(pango, &l.fontDescribeAbsolute, "pango_font_describe_with_absolute_size")
 	bind(pango, &l.metricsGetAscent, "pango_font_metrics_get_ascent")
@@ -303,19 +325,20 @@ func loadPango() error {
 	bind(pango, &l.descSetStyle, "pango_font_description_set_style")
 	bind(pango, &l.descSetAbsoluteSize, "pango_font_description_set_absolute_size")
 	bind(pango, &l.descGetSize, "pango_font_description_get_size")
-	bind(pango, &l.layoutNew, "pango_layout_new")
-	bind(pango, &l.layoutSetText, "pango_layout_set_text")
-	bind(pango, &l.layoutSetFontDescription, "pango_layout_set_font_description")
-	bind(pango, &l.layoutSetWidth, "pango_layout_set_width")
-	bind(pango, &l.layoutSetWrap, "pango_layout_set_wrap")
-	bind(pango, &l.layoutSetAutoDir, "pango_layout_set_auto_dir")
-	bind(pango, &l.layoutSetTabs, "pango_layout_set_tabs")
+	sym(pango, &l.layoutNew, "pango_layout_new")
+	sym(pango, &l.layoutContextChanged, "pango_layout_context_changed")
+	sym(pango, &l.layoutSetText, "pango_layout_set_text")
+	sym(pango, &l.layoutSetFontDescription, "pango_layout_set_font_description")
+	sym(pango, &l.layoutSetWidth, "pango_layout_set_width")
+	sym(pango, &l.layoutSetWrap, "pango_layout_set_wrap")
+	sym(pango, &l.layoutSetAutoDir, "pango_layout_set_auto_dir")
+	sym(pango, &l.layoutSetTabs, "pango_layout_set_tabs")
 	bind(pango, &l.tabArrayNew, "pango_tab_array_new")
 	bind(pango, &l.tabArraySetTab, "pango_tab_array_set_tab")
 	bind(pango, &l.tabArrayFree, "pango_tab_array_free")
-	bind(pango, &l.layoutGetLineCount, "pango_layout_get_line_count")
-	bind(pango, &l.layoutGetLineReadonly, "pango_layout_get_line_readonly")
-	bind(pango, &l.layoutSetAttributes, "pango_layout_set_attributes")
+	sym(pango, &l.layoutGetLineCount, "pango_layout_get_line_count")
+	sym(pango, &l.layoutGetLineReadonly, "pango_layout_get_line_readonly")
+	sym(pango, &l.layoutSetAttributes, "pango_layout_set_attributes")
 	bind(pango, &l.attrListNew, "pango_attr_list_new")
 	bind(pango, &l.attrListUnref, "pango_attr_list_unref")
 	bind(pango, &l.attrListInsert, "pango_attr_list_insert")
@@ -363,10 +386,22 @@ func loadPango() error {
 	bind(pango, &l.attrFontFeaturesNew, "pango_attr_font_features_new")
 	bind(pango, &l.attrAllowBreaksNew, "pango_attr_allow_breaks_new")
 	bind(pango, &l.metricsGetHeight, "pango_font_metrics_get_height")
-	bind(pango, &l.fontGetHBFont, "pango_font_get_hb_font")
+	sym(pango, &l.fontGetHBFont, "pango_font_get_hb_font")
 	if hb, err := open("libharfbuzz.so.0"); err == nil {
-		bind(hb, &l.hbNominalGlyph, "hb_font_get_nominal_glyph")
-		bind(hb, &l.hbGlyphHAdvance, "hb_font_get_glyph_h_advance")
+		sym(hb, &l.hbNominalGlyph, "hb_font_get_nominal_glyph")
+		sym(hb, &l.hbGlyphHAdvance, "hb_font_get_glyph_h_advance")
+		sym(hb, &l.hbFontGetFace, "hb_font_get_face")
+		sym(hb, &l.hbFaceReferenceTable, "hb_face_reference_table")
+		bind(hb, &l.hbBlobGetData, "hb_blob_get_data")
+		sym(hb, &l.hbBlobDestroy, "hb_blob_destroy")
+		// A font's cap height and x-height: HarfBuzz 4.0 estimates what
+		// the font lacks; 2.6 only says it lacks them (hbMetricsExact).
+		if p, err := purego.Dlsym(hb, "hb_ot_metrics_get_position_with_fallback"); err == nil && p != 0 {
+			l.hbMetrics = p
+		} else {
+			sym(hb, &l.hbMetrics, "hb_ot_metrics_get_position")
+			l.hbMetricsExact = true
+		}
 	}
 	if ft, err := open("libpangoft2-1.0.so.0"); err == nil {
 		bind(ft, &l.fontMapConfigChanged, "pango_fc_font_map_config_changed")
@@ -385,6 +420,7 @@ func loadPango() error {
 		bind(fc, &l.fcPatternDel, "FcPatternDel")
 		bind(fc, &l.fcFontSetAdd, "FcFontSetAdd")
 		bind(fc, &l.fcPatternGetLangSet, "FcPatternGetLangSet")
+		bind(fc, &l.fcPatternGetMatrix, "FcPatternGetMatrix")
 		bind(fc, &l.fcLangSetHasLang, "FcLangSetHasLang")
 		bind(fc, &l.fcConfigSubstitute, "FcConfigSubstitute")
 		bind(fc, &l.fcDefaultSubstitute, "FcDefaultSubstitute")
@@ -399,31 +435,48 @@ type pangoEngine struct {
 	fontMap uintptr
 	context uintptr
 
+	// Reused PangoLayout for layoutLines, with the state last set on it.
+	layout         uintptr
+	layoutDir      int32
+	layoutDesc     uintptr
+	layoutWidth    int32
+	layoutWrap     int32
+	layoutHasAttrs bool
+	layoutHasTabs  bool
+
+	// Scratch buffers for UTF-8 encoding in layoutLines.
+	utf8Buf []byte
+	idxBuf  []int
+
+	// ascii holds cached short printable ASCII shaping (numbers_linux.go);
+	// wrapFonts and wholes hold cached whole-line shaping for wrapping across
+	// widths (wrap_linux.go).
+	ascii     map[pangoStyleKey]*asciiFont
+	wrapFonts map[pangoStyleKey]*wrapFont
+	wholes    map[pangoWholeKey]*keptWhole
+	textSeed  maphash.Seed
+	frame     uint64
+
 	descs map[Style]uintptr // font descriptions, by style
 	// fonts finds Fonts by their PangoFont, which they hold a reference
 	// to until they are unreachable (nativeFonts).
 	fonts  map[uintptr]*Font
 	scaled map[scaledKey]uintptr
 
-	registered map[string]bool // files of registered fonts
 	// names are the names the app's fonts are listed under: the one the
 	// app gave, or their own; appFamily the own family of each, by
 	// lowercased name.
 	names     []string
 	appFamily map[string]string
-	// files are the own families of each file of the app's fonts; given
-	// the families the app gave each file, their own when it gave none;
-	// ownOf the own families of each face that a family the app gives
-	// other files is taken from (takeFamilies).
-	files map[string][]string
-	given map[string][]string
-	ownOf map[uintptr][]string
 	// uiFamily is the desktop's interface font, which system-ui stands for
 	// before fontconfig's default.
 	uiFamily string
 	// The cairo antialiasing, hint style and subpixel order of the
 	// desktop's settings (setFontRendering), as GTK has its labels draw.
 	antialias, hintStyle, subpixels int32
+	// hintMetrics fits metrics and glyph positions to whole pixels
+	// (applyOptions).
+	hintMetrics bool
 	// languages are the PangoLanguages of tags.
 	languages map[string]uintptr
 	// hanFamilies are the families fontconfig picks for the languages
@@ -436,33 +489,73 @@ type pangoEngine struct {
 	kept   []bool
 }
 
+func pangoUnref(obj uintptr) {
+	if obj != 0 {
+		purego.SyscallN(pangoLib.gObjectUnref, obj)
+	}
+}
+
+func (e *pangoEngine) resetLayout() {
+	if e.layout != 0 {
+		pangoUnref(e.layout)
+		e.layout = 0
+		e.layoutDesc = 0
+		e.layoutWidth = -1
+		e.layoutWrap = -1
+		e.layoutDir = -1
+		e.layoutHasAttrs = false
+		e.layoutHasTabs = false
+	}
+}
+
+func (e *pangoEngine) clearFastCaches() {
+	clear(e.ascii)
+	clear(e.wrapFonts)
+	clear(e.wholes)
+	e.resetLayout()
+}
+
 // setFontRendering takes the desktop's settings (platform.FontRendering)
-// for the fonts made from now on.
-func (e *pangoEngine) setFontRendering(antialias, hinting, subpixels string) {
-	e.antialias = map[string]int32{"none": cairoAntialiasNone, "gray": cairoAntialiasGray, "subpixel": cairoAntialiasSubpixel}[antialias]
-	e.hintStyle = map[string]int32{"none": cairoHintStyleNone, "slight": cairoHintStyleSlight, "medium": cairoHintStyleMedium, "full": cairoHintStyleFull}[hinting]
-	e.subpixels = map[string]int32{"rgb": 1, "bgr": 2, "vrgb": 3, "vbgr": 4}[subpixels]
+// for the fonts made from now on; nil returns to GTK 4's automatic font
+// rendering, which a fresh engine starts with.
+func (e *pangoEngine) setFontRendering(r *fontRendering) {
+	if r == nil {
+		e.antialias, e.hintStyle, e.subpixels, e.hintMetrics = cairoAntialiasGray, cairoHintStyleSlight, 0, false
+	} else {
+		e.antialias = map[string]int32{"none": cairoAntialiasNone, "gray": cairoAntialiasGray, "subpixel": cairoAntialiasSubpixel}[r.antialias]
+		e.hintStyle = map[string]int32{"none": cairoHintStyleNone, "slight": cairoHintStyleSlight, "medium": cairoHintStyleMedium, "full": cairoHintStyleFull}[r.hinting]
+		e.subpixels = map[string]int32{"rgb": 1, "bgr": 2, "vrgb": 3, "vbgr": 4}[r.subpixels]
+		e.hintMetrics = r.hintMetrics
+	}
 	e.applyOptions()
+	e.clearFastCaches()
 	for _, sf := range e.scaled {
 		pangoLib.cairoScaledFontDestroy(sf)
 	}
 	clear(e.scaled)
 }
 
-// applyOptions gives the context GTK's font options for labels: the
-// desktop's antialiasing, hint style and subpixel order, metrics hinted
-// to whole pixels, and glyphs on whole pixels.
+// applyOptions gives the context the font options GTK gives its labels
+// (update_pango_context): the antialiasing, hint style and subpixel order
+// of setFontRendering, and, if hintMetrics, metrics hinted to whole
+// pixels and glyphs on whole pixels, as GTK 3 and GTK 4's manual font
+// rendering with gtk-hint-font-metrics; else neither, as GTK 4's
+// automatic font rendering, its default since 4.16 (#4137).
 func (e *pangoEngine) applyOptions() {
 	l := &pangoLib
 	opts := l.cairoFontOptionsCreate()
 	l.cairoFontOptionsAntialias(opts, e.antialias)
 	l.cairoFontOptionsHintStyle(opts, e.hintStyle)
 	l.cairoFontOptionsSubpixel(opts, e.subpixels)
-	l.cairoFontOptionsHintMets(opts, cairoHintMetricsOn)
+	metrics, round := int32(cairoHintMetricsOff), gFalse
+	if e.hintMetrics {
+		metrics, round = cairoHintMetricsOn, gTrue
+	}
+	l.cairoFontOptionsHintMets(opts, metrics)
 	l.contextSetFontOptions(e.context, opts)
 	l.cairoFontOptionsDestroy(opts)
 	if l.contextSetRoundPositions != nil {
-		l.contextSetRoundPositions(e.context, int32(gTrue))
+		l.contextSetRoundPositions(e.context, int32(round))
 	}
 }
 
@@ -475,12 +568,14 @@ func (e *pangoEngine) setUIFamily(family string) {
 		pangoLib.descFree(d)
 	}
 	clear(e.descs)
+	e.clearFastCaches()
 }
 
 type scaledKey struct {
 	font     *Font
 	scale    float32
 	subpixel bool
+	unhinted bool
 }
 
 // pangoLoaded binds the functions of Pango and its libraries once, as
@@ -497,13 +592,16 @@ func newPango() (*pangoEngine, error) {
 		descs:       map[Style]uintptr{},
 		fonts:       map[uintptr]*Font{},
 		scaled:      map[scaledKey]uintptr{},
-		registered:  map[string]bool{},
 		appFamily:   map[string]string{},
-		files:       map[string][]string{},
-		given:       map[string][]string{},
-		ownOf:       map[uintptr][]string{},
 		languages:   map[string]uintptr{},
 		hanFamilies: map[[2]string]string{},
+		ascii:       map[pangoStyleKey]*asciiFont{},
+		wrapFonts:   map[pangoStyleKey]*wrapFont{},
+		wholes:      map[pangoWholeKey]*keptWhole{},
+		textSeed:    maphash.MakeSeed(),
+		layoutDir:   -1,
+		layoutWidth: -1,
+		layoutWrap:  -1,
 	}
 	// A font map of our own: the default one belongs to the thread that
 	// asks for it, and goroutines move between threads.
@@ -513,9 +611,9 @@ func newPango() (*pangoEngine, error) {
 	}
 	e.context = l.fontMapCreateContext(e.fontMap)
 	pinLCDFilter()
-	// Until the app has the desktop's settings, GDK's defaults on X11
-	// without a settings daemon: grayscale antialiasing, medium hinting.
-	e.antialias, e.hintStyle = cairoAntialiasGray, cairoHintStyleMedium
+	// Until the app has the desktop's settings, GTK 4's automatic font
+	// rendering: grayscale antialiasing, slight hinting, unhinted metrics.
+	e.antialias, e.hintStyle = cairoAntialiasGray, cairoHintStyleSlight
 	e.applyOptions()
 	return e, nil
 }
@@ -662,6 +760,7 @@ func (e *pangoEngine) desc(style Style) uintptr {
 			l.descFree(d)
 		}
 		clear(e.descs)
+		e.layoutDesc = 0
 	}
 	d := l.descNew()
 	l.descSetFamily(d, pangoFamily(key.Family, e.uiFamily, nil))
@@ -681,25 +780,41 @@ func (e *pangoEngine) font(style Style) *Font {
 	if font == 0 {
 		return nil
 	}
-	f := e.fontOf(font)
-	pangoLib.gObjectUnref(font)
+	f := e.fontOf(font, 0)
+	pangoUnref(font)
 	return f
 }
 
-// fontOf returns the Font of a PangoFont.
-func (e *pangoEngine) fontOf(font uintptr) *Font {
+// fontOf returns the Font of a PangoFont. For a run, ask for metrics in
+// the language Pango laid it out in: PangoCairo caches them by language
+// sample and lays the sample out on a miss. Only the approximate widths,
+// which we don't use, depend on the sample.
+func (e *pangoEngine) fontOf(font, language uintptr) *Font {
 	if f, ok := e.fonts[font]; ok {
 		return f
 	}
 	l := &pangoLib
-	l.gObjectRef(font)
+	purego.SyscallN(l.gObjectRef, font)
 	f := &Font{native: font}
 	e.own(f)
 	if d := l.fontDescribeAbsolute(font); d != 0 {
 		f.Size = float32(l.descGetSize(d)) / pangoScale
 		l.descFree(d)
+		// A bitmap font's pixel size is its strike's, which fontconfig
+		// scales to the size asked for with the pattern's matrix (its
+		// 10-scale-bitmap-fonts.conf): Noto Color Emoji's 109 pixels at
+		// 16/109 for 16. The glyphs are drawn at the product, and so are
+		// the Font's of the other engines (#3729).
+		if l.fcPatternGetMatrix != nil {
+			var pattern uintptr
+			l.gObjectGetPointer(font, "pattern", &pattern, 0)
+			var m *fcMatrix
+			if pattern != 0 && l.fcPatternGetMatrix(pattern, "matrix", 0, &m) == fcResultMatch && m != nil && m.yy > 0 {
+				f.Size *= float32(m.yy)
+			}
+		}
 	}
-	if m := l.fontGetMetrics(font, 0); m != 0 {
+	if m := l.fontGetMetrics(font, language); m != 0 {
 		f.Ascent = float32(l.metricsGetAscent(m)) / pangoScale
 		f.Descent = float32(l.metricsGetDescent(m)) / pangoScale
 		// Hinted metrics are whole pixels (DIPs), rounded up.
@@ -712,14 +827,150 @@ func (e *pangoEngine) fontOf(font uintptr) *Font {
 		}
 		l.metricsUnref(m)
 	}
+	f.CapHeight, f.XHeight = e.heights(font)
 	e.fonts[font] = f
 	return f
+}
+
+// heights returns how high a font's flat capitals and its x reach above
+// the baseline, in DIPs, from HarfBuzz: the font's OS/2 table, or else
+// its glyphs. 0 for what HarfBuzz doesn't tell.
+func (e *pangoEngine) heights(font uintptr) (capHeight, xHeight float32) {
+	l := &pangoLib
+	if l.fontGetHBFont == 0 || l.hbMetrics == 0 {
+		return 0, 0
+	}
+	hb, _, _ := purego.SyscallN(l.fontGetHBFont, font)
+	if hb == 0 {
+		return 0, 0
+	}
+	// Pango scales its HarfBuzz fonts to Pango units.
+	get := func(tag uint32) float32 {
+		var pos int32
+		ok, _, _ := purego.SyscallN(l.hbMetrics, hb, uintptr(tag), uintptr(unsafe.Pointer(&pos)))
+		if l.hbMetricsExact && int32(ok) == 0 {
+			return 0
+		}
+		return max(float32(pos)/pangoScale, 0)
+	}
+	return get(hbTag("cpht")), get(hbTag("xhgt"))
+}
+
+// faceKey returns HarfBuzz's face of f, which Pango shares between the
+// fonts it makes of one face (faceKeyer), or 0.
+func (e *pangoEngine) faceKey(f *Font) uintptr {
+	l := &pangoLib
+	if f.native == 0 || l.fontGetHBFont == 0 || l.hbFontGetFace == 0 {
+		return 0
+	}
+	hb, _, _ := purego.SyscallN(l.fontGetHBFont, f.native)
+	if hb == 0 {
+		return 0
+	}
+	face, _, _ := purego.SyscallN(l.hbFontGetFace, hb)
+	return face
+}
+
+// fontTable returns a copy of f's table tagged tag, nil if it has none
+// (tableReader), from HarfBuzz's face of it.
+func (e *pangoEngine) fontTable(f *Font, tag uint32) []byte {
+	l := &pangoLib
+	if l.fontGetHBFont == 0 || l.hbFontGetFace == 0 || l.hbFaceReferenceTable == 0 || l.hbBlobGetData == nil || l.hbBlobDestroy == 0 {
+		return nil
+	}
+	hb, _, _ := purego.SyscallN(l.fontGetHBFont, f.native)
+	if hb == 0 {
+		return nil
+	}
+	face, _, _ := purego.SyscallN(l.hbFontGetFace, hb)
+	if face == 0 {
+		return nil
+	}
+	blob, _, _ := purego.SyscallN(l.hbFaceReferenceTable, face, uintptr(tag))
+	if blob == 0 {
+		return nil
+	}
+	defer purego.SyscallN(l.hbBlobDestroy, blob)
+	var n uint32
+	data := l.hbBlobGetData(blob, &n)
+	if data == nil || n == 0 {
+		return nil
+	}
+	return append([]byte(nil), unsafe.Slice(data, n)...)
+}
+
+// hbTag is HarfBuzz's HB_TAG of four letters.
+func hbTag(s string) uint32 {
+	return uint32(s[0])<<24 | uint32(s[1])<<16 | uint32(s[2])<<8 | uint32(s[3])
 }
 
 func (e *pangoEngine) shape(text []rune, style Style, spans []Span, width float32, rtl, wholeWords bool) []shapedLine {
 	if len(text) == 0 {
 		return nil
 	}
+	if lines := e.shapeASCII(text, style, spans, width, rtl); lines != nil {
+		return lines
+	}
+	if wrapsFromWholePango(text, style, spans, width, rtl, wholeWords) {
+		if lines := e.wrapWhole(text, style, width); lines != nil {
+			return lines
+		}
+	}
+	n := len(text)
+	if width <= 0 || rtl || text[n-1] != ' ' || strings.TrimRight(string(text), " ") == "" {
+		return e.shapeLines(text, style, spans, width, rtl, wholeWords)
+	}
+	// The spaces ending a paragraph hang past the width, as they do
+	// ending a wrapped line, and as the other engines and browsers have
+	// them: Pango fits them in the last line, where a space typed at the
+	// end of a full line would take its last word to the next, and a
+	// paragraph laid out in pieces (richtext's chunks) would break apart
+	// from the whole. A letter after them, of their style, which no line
+	// keeps, has them end a line as they do within a paragraph.
+	k0 := n
+	for k0 > 0 && text[k0-1] == ' ' {
+		k0--
+	}
+	ext := append(text[:n:n], 'x')
+	if k := len(spans); k > 0 && spans[k-1].End >= n {
+		spans = slices.Clone(spans)
+		spans[k-1].End = n + 1
+	}
+	lines := e.shapeLines(ext, style, spans, width, false, wholeWords)
+	if k := len(lines); k > 1 && lines[k-1].start >= n {
+		lines = lines[:k-1]
+	}
+	if len(lines) > 0 {
+		last := &lines[len(lines)-1]
+		last.end = min(last.end, n)
+		runs := last.runs[:0]
+		for _, r := range last.runs {
+			gs := r.glyphs[:0]
+			for _, g := range r.glyphs {
+				if g.Cluster >= n {
+					continue
+				}
+				if g.Cluster >= k0 && g.Font != nil && g.Font.native != 0 {
+					// As wide as the spaces ending a wrapped line.
+					if id, w := e.space(g.Font.native, ' '); id != pangoGlyphEmpty {
+						g.ID, g.Advance = id, float32(w)/pangoScale
+					}
+				}
+				gs = append(gs, g)
+			}
+			r.glyphs, r.end = gs, min(r.end, n)
+			if r.start < n {
+				runs = append(runs, r)
+			}
+		}
+		last.runs = runs
+	}
+	return lines
+}
+
+// shapeLines shapes text and breaks it into lines of width, keeping the
+// words of languages that keep them whole.
+func (e *pangoEngine) shapeLines(text []rune, style Style, spans []Span, width float32, rtl, wholeWords bool) []shapedLine {
 	kept := e.keptWords(text, style, spans, width)
 	if kept == nil {
 		return e.layoutLines(text, style, spans, width, rtl, wholeWords, nil)
@@ -738,7 +989,7 @@ func (e *pangoEngine) shape(text []rune, style Style, spans []Span, width float3
 		over := -1
 		for i := 0; i < len(lines) && !wholeWords; i++ {
 			l := lines[i]
-			if w, _ := paddedWidth(l, text, nil); w > width+max(style.LetterSpacing, 0)+1e-2 && dropKept(kept, l.start, l.end) {
+			if w, _ := paddedWidth(l, text, nil, false); w > width+max(style.LetterSpacing, 0)+1e-2 && dropKept(kept, l.start, l.end) {
 				over = i
 				break
 			}
@@ -806,35 +1057,87 @@ func dropKept(kept [][2]int, start, end int) bool {
 	return dropped
 }
 
+// encodeUTF8 encodes runes into e.utf8Buf and e.idxBuf without allocating when
+// they fit the existing scratch capacity.
+func (e *pangoEngine) encodeUTF8(runes []rune) ([]byte, []int) {
+	if cap(e.utf8Buf) > maxScratch*4 {
+		e.utf8Buf = nil
+		e.idxBuf = nil
+	}
+	buf := e.utf8Buf[:0]
+	idx := e.idxBuf[:0]
+	for i, r := range runes {
+		if r < utf8.RuneSelf {
+			buf = append(buf, byte(r))
+			idx = append(idx, i)
+			continue
+		}
+		n := len(buf)
+		buf = utf8.AppendRune(buf, r)
+		for range len(buf) - n {
+			idx = append(idx, i)
+		}
+	}
+	idx = append(idx, len(runes))
+	e.utf8Buf = buf
+	e.idxBuf = idx
+	return buf, idx
+}
+
 // layoutLines has Pango shape text and break it into lines, not within the
 // runs of kept.
 func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width float32, rtl, wholeWords bool, kept [][2]int) []shapedLine {
 	l := &pangoLib
-	utf8, index := utf8Text(text)
+	utf8Bytes, index := e.encodeUTF8(text)
 	dir := int32(pangoDirLTR)
 	if rtl {
 		dir = pangoDirRTL
 	}
-	l.contextSetBaseDir(e.context, dir)
-	layout := l.layoutNew(e.context)
-	if layout == 0 {
-		return nil
+	if e.layout == 0 {
+		e.layout, _, _ = purego.SyscallN(l.layoutNew, e.context)
+		if e.layout == 0 {
+			return nil
+		}
+		purego.SyscallN(l.layoutSetAutoDir, e.layout, uintptr(gFalse))
+		e.layoutDir = -1
+		e.layoutDesc = 0
+		e.layoutWidth = -1
+		e.layoutWrap = -1
+		e.layoutHasAttrs = false
+		e.layoutHasTabs = false
 	}
-	defer l.gObjectUnref(layout)
-	l.layoutSetAutoDir(layout, int32(gFalse))
-	l.layoutSetFontDescription(layout, e.desc(style))
-	l.layoutSetText(layout, &utf8[0], int32(len(utf8)))
+	layout := e.layout
+	if dir != e.layoutDir {
+		purego.SyscallN(l.contextSetBaseDir, e.context, uintptr(uint32(dir)))
+		purego.SyscallN(l.layoutContextChanged, layout)
+		e.layoutDir = dir
+	}
+	desc := e.desc(style)
+	if desc != e.layoutDesc {
+		purego.SyscallN(l.layoutSetFontDescription, layout, desc)
+		e.layoutDesc = desc
+	}
+	purego.SyscallN(l.layoutSetText, layout, uintptr(unsafe.Pointer(&utf8Bytes[0])), uintptr(uint32(len(utf8Bytes))))
 	if attrs := e.attributes(style, spans, text, kept); attrs != 0 {
-		l.layoutSetAttributes(layout, attrs)
+		purego.SyscallN(l.layoutSetAttributes, layout, attrs)
 		l.attrListUnref(attrs)
+		e.layoutHasAttrs = true
+	} else if e.layoutHasAttrs {
+		purego.SyscallN(l.layoutSetAttributes, layout, 0)
+		e.layoutHasAttrs = false
 	}
 	if style.tabStop > 0 {
 		// One stop, which Pango repeats at multiples of its position.
 		tabs := l.tabArrayNew(1, int32(gFalse))
 		l.tabArraySetTab(tabs, 0, pangoTabLeft, int32(min(math.Round(float64(style.tabStop)*pangoScale), math.MaxInt32)))
-		l.layoutSetTabs(layout, tabs)
+		purego.SyscallN(l.layoutSetTabs, layout, tabs)
 		l.tabArrayFree(tabs)
+		e.layoutHasTabs = true
+	} else if e.layoutHasTabs {
+		purego.SyscallN(l.layoutSetTabs, layout, 0)
+		e.layoutHasTabs = false
 	}
+	wantWidth := int32(-1)
 	if width > 0 {
 		// Round up to whole Pango units: truncating can make the box a
 		// thousandth of a dip narrower than the text measured within it.
@@ -846,33 +1149,55 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 		if style.LetterSpacing > 0 {
 			w += math.Round(float64(style.LetterSpacing) * pangoScale)
 		}
-		l.layoutSetWidth(layout, int32(min(w, math.MaxInt32)))
+		wantWidth = int32(min(w, math.MaxInt32))
+	}
+	if wantWidth != e.layoutWidth {
+		purego.SyscallN(l.layoutSetWidth, layout, uintptr(uint32(wantWidth)))
+		e.layoutWidth = wantWidth
+	}
+	if width > 0 {
+		wantWrap := int32(pangoWrapWordChar)
 		if wholeWords {
-			l.layoutSetWrap(layout, pangoWrapWord)
-		} else {
-			l.layoutSetWrap(layout, pangoWrapWordChar)
+			wantWrap = pangoWrapWord
+		}
+		if wantWrap != e.layoutWrap {
+			purego.SyscallN(l.layoutSetWrap, layout, uintptr(uint32(wantWrap)))
+			e.layoutWrap = wantWrap
 		}
 	}
-	at := func(b int32) int { return index[max(0, min(int(b), len(utf8)))] }
-	n := l.layoutGetLineCount(layout)
-	lines := make([]shapedLine, 0, n)
+	utf8Len := len(utf8Bytes)
+	at := func(b int32) int {
+		bi := int(b)
+		if bi < 0 {
+			bi = 0
+		} else if bi > utf8Len {
+			bi = utf8Len
+		}
+		return index[bi]
+	}
+	nRet, _, _ := purego.SyscallN(l.layoutGetLineCount, layout)
+	n := int32(nRet)
+	lineMark := len(e.shapeScratch.lines)
+	var lines []shapedLine
 	for i := range n {
-		line := l.layoutGetLineReadonly(layout, i)
-		if line == nil {
+		lp, _, _ := purego.SyscallN(l.layoutGetLineReadonly, layout, uintptr(uint32(i)))
+		if lp == 0 {
 			continue
 		}
+		line := (*pangoLayoutLine)(*(*unsafe.Pointer)(unsafe.Pointer(&lp)))
 		sl := shapedLine{start: at(line.startIndex), end: at(line.startIndex + line.length)}
 		x := int32(0)
+		runMark := len(e.shapeScratch.runs)
 		// The runs are in visual order, each with its glyphs.
 		for r := line.runs; r != nil; r = r.next {
 			run := (*pangoGlyphItem)(r.data)
 			item, gs := run.item, run.glyphs
-			f := e.fontOf(item.font)
+			f := e.fontOf(item.font, item.language)
 			sr := shapedRun{font: f, start: at(item.offset), end: at(item.offset + item.length)}
 			if gs.numGlyphs > 0 {
 				infos := unsafe.Slice(gs.glyphs, gs.numGlyphs)
 				clusters := unsafe.Slice(gs.logClusters, gs.numGlyphs)
-				sr.glyphs = make([]Glyph, len(infos))
+				sr.glyphs = e.glyphRoom(len(infos))
 				for j, g := range infos {
 					cluster := at(item.offset + clusters[j])
 					// Pango empties the space ending a wrapped line; the
@@ -893,9 +1218,9 @@ func (e *pangoEngine) layoutLines(text []rune, style Style, spans []Span, width 
 					x += g.width
 				}
 			}
-			sl.runs = append(sl.runs, sr)
+			sl.runs = e.addRun(runMark, sr)
 		}
-		lines = append(lines, sl)
+		lines = e.addLine(lineMark, sl)
 	}
 	return lines
 }
@@ -996,6 +1321,9 @@ func (e *pangoEngine) attributes(style Style, spans []Span, text []rune, kept []
 		}
 		if sp.Italic {
 			add(l.attrStyleNew(pangoStyleItalic), b0, b1)
+		} else if sp.Upright {
+			// Upright in an italic text, whose font description is italic.
+			add(l.attrStyleNew(pangoStyleNormal), b0, b1)
 		}
 		add(spacing(sp.LetterSpacing, sp.SpacingSet), b0, b1)
 		add(features(sp.Features), b0, b1)
@@ -1086,15 +1414,20 @@ func spansWriteHan(spans []Span) bool {
 // rune in a font, from HarfBuzz as Pango shapes it.
 func (e *pangoEngine) space(font uintptr, r rune) (uint32, int32) {
 	l := &pangoLib
-	if l.fontGetHBFont == nil || l.hbNominalGlyph == nil || l.hbGlyphHAdvance == nil {
+	if l.fontGetHBFont == 0 || l.hbNominalGlyph == 0 || l.hbGlyphHAdvance == 0 {
 		return pangoGlyphEmpty, 0
 	}
-	hb := l.fontGetHBFont(font)
+	hb, _, _ := purego.SyscallN(l.fontGetHBFont, font)
 	var glyph uint32
-	if hb == 0 || l.hbNominalGlyph(hb, r, &glyph) == 0 {
+	if hb == 0 {
 		return pangoGlyphEmpty, 0
 	}
-	return glyph, l.hbGlyphHAdvance(hb, glyph)
+	ok, _, _ := purego.SyscallN(l.hbNominalGlyph, hb, uintptr(uint32(r)), uintptr(unsafe.Pointer(&glyph)))
+	if int32(ok) == 0 {
+		return pangoGlyphEmpty, 0
+	}
+	adv, _, _ := purego.SyscallN(l.hbGlyphHAdvance, hb, uintptr(glyph))
+	return glyph, int32(adv)
 }
 
 // scaledFont returns a cairo font drawing a Font's glyphs at scale pixels
@@ -1102,8 +1435,8 @@ func (e *pangoEngine) space(font uintptr, r rune) (uint32, int32) {
 // scaledFont returns the cairo font of f at scale pixels per DIP, with the
 // context's options, but grayscale antialiasing instead of subpixel unless
 // subpixel.
-func (e *pangoEngine) scaledFont(f *Font, scale float32, subpixel bool) uintptr {
-	key := scaledKey{f, scale, subpixel}
+func (e *pangoEngine) scaledFont(f *Font, scale float32, subpixel, hint bool) uintptr {
+	key := scaledKey{f, scale, subpixel, !hint}
 	if sf, ok := e.scaled[key]; ok {
 		return sf
 	}
@@ -1125,6 +1458,12 @@ func (e *pangoEngine) scaledFont(f *Font, scale float32, subpixel bool) uintptr 
 	identity := cairoMatrix{xx: 1, yy: 1}
 	opts := l.cairoFontOptionsCreate()
 	l.cairoScaledFontOptions(src, opts)
+	if !hint {
+		// The outline as it is, not fitted to the pixel grid, which
+		// would make a glyph's height a whole number of pixels at
+		// every scale (#2708).
+		l.cairoFontOptionsHintStyle(opts, cairoHintStyleNone)
+	}
 	if !subpixel && e.antialias != cairoAntialiasNone {
 		// Also where the desktop's settings leave antialiasing to
 		// fontconfig (cairo's default), which may give the font subpixel
@@ -1162,9 +1501,15 @@ func (e *pangoEngine) textParams() (scene.TextParams, bool) {
 	return scene.TextParams{}, e.antialias == cairoAntialiasSubpixel
 }
 
-// positions puts glyphs on whole pixels, as GTK does: Pango rounds their
-// positions, and labels sit on whole pixels.
-func (e *pangoEngine) positions(*Font, float32, bool) (int, bool) { return 1, true }
+// positions puts glyphs where GTK does: on whole pixels where Pango
+// rounds their positions (hintMetrics), else at the nearest of four
+// positions a pixel, as GSK draws hinted glyphs.
+func (e *pangoEngine) positions(*Font, float32, bool) (int, bool) {
+	if e.hintMetrics {
+		return 1, true
+	}
+	return 4, true
+}
 
 // decorate places underlines and strikethroughs as GTK draws a label's
 // (PangoRenderer): at the positions and thicknesses of the run's font,
@@ -1172,7 +1517,10 @@ func (e *pangoEngine) positions(*Font, float32, bool) (int, bool) { return 1, tr
 // advances of the run, a strikethrough along its ink.
 func (e *pangoEngine) decorate(r decoRange) []Stroke {
 	s := r.scale
-	base := e.baseline(r.baseline() * s)
+	base := r.baseline() * s
+	if e.hintMetrics {
+		base = e.baseline(base)
+	}
 	var out []Stroke
 	r.runs(func(f *Font, i, j int) {
 		ink0, ink1 := float32(math.MaxFloat32), float32(-math.MaxFloat32)
@@ -1192,7 +1540,10 @@ func (e *pangoEngine) decorate(r decoRange) []Stroke {
 			}
 			x0, x1 = ink0, ink1
 		}
-		st := Stroke{X0: (r.x + x0) * s, X1: (r.x + x1) * s, Top: base - top*s, Bottom: base - top*s + thick*s}
+		// On whole device pixels, as GSK fills the rectangles PangoRenderer
+		// gives it: unhinted metrics put them between pixels.
+		y0 := float32(math.Round(float64(base - top*s)))
+		st := Stroke{X0: (r.x + x0) * s, X1: (r.x + x1) * s, Top: y0, Bottom: y0 + max(float32(math.Round(float64(thick*s))), 1)}
 		// Runs whose lines meet make one, as PangoRenderer draws them.
 		if n := len(out); n > 0 && out[n-1].Top == st.Top && out[n-1].Bottom == st.Bottom {
 			out[n-1].X1 = max(out[n-1].X1, st.X1)
@@ -1220,26 +1571,44 @@ func (e *pangoEngine) ink(f *Font, id uint32) (a, b float32, ok bool) {
 	return float32(ink.x) / pangoScale, float32(ink.x+ink.width) / pangoScale, true
 }
 
-// baseline is the whole pixel at or above y, as a GTK label's.
-func (e *pangoEngine) baseline(y float32) float32 { return float32(math.Floor(float64(y) + 1e-3)) }
+// baseline is the whole pixel a GTK label's baseline is on: the nearest,
+// as GSK rounds where it draws glyphs, or, where metrics are hinted
+// (hintMetrics), the one at or above y, as GTK 3.
+func (e *pangoEngine) baseline(y float32) float32 {
+	if !e.hintMetrics {
+		return nearest(y)
+	}
+	return float32(math.Floor(float64(y) + 1e-3))
+}
 
 func (e *pangoEngine) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, true)
+}
+
+// unhintedGlyph is glyph with outlines as they are (unhinting).
+func (e *pangoEngine) unhintedGlyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
+	return e.hinted(f, id, scale, dx, subpixel, false)
+}
+
+// hinted is glyph, hinted as the desktop's settings say if hint, else
+// not at all.
+func (e *pangoEngine) hinted(f *Font, id uint32, scale, dx float32, subpixel, hint bool) bitmap {
 	// Pango's empty glyphs, and the boxes it draws for missing ones, are
 	// not the font's.
 	if id == pangoGlyphEmpty || id&pangoGlyphUnknow != 0 {
 		return bitmap{}
 	}
-	b := e.draw(f, id, scale, dx, false)
+	b := e.draw(f, id, scale, dx, false, hint)
 	if b.color || b.pix == nil || !subpixel || e.antialias != cairoAntialiasSubpixel {
 		return b
 	}
-	return e.draw(f, id, scale, dx, true)
+	return e.draw(f, id, scale, dx, true, hint)
 }
 
 // draw rasterizes a glyph with cairo: with subpixel antialiasing if
 // subpixel, else in grayscale, or in color for color fonts.
-func (e *pangoEngine) draw(f *Font, id uint32, scale, dx float32, subpixel bool) bitmap {
-	sf := e.scaledFont(f, scale, subpixel)
+func (e *pangoEngine) draw(f *Font, id uint32, scale, dx float32, subpixel, hint bool) bitmap {
+	sf := e.scaledFont(f, scale, subpixel, hint)
 	if sf == 0 {
 		return bitmap{}
 	}
@@ -1441,30 +1810,25 @@ func (e *pangoEngine) register(data []byte, family string) error {
 		return fmt.Errorf("mygo: cannot add font: %w", err)
 	}
 	config := l.fcConfigGetCurrent()
-	if !e.registered[path] {
-		if l.fcConfigAppFontAddFile(config, path) == 0 {
-			return errors.New("mygo: cannot add font: not a font fontconfig reads")
-		}
-		e.registered[path] = true
-	}
-	names, ok := e.files[path]
-	if !ok {
-		names = fontFamilies(config, path)
-		e.files[path] = names
+	fcAppFonts.mu.Lock()
+	defer fcAppFonts.mu.Unlock()
+	names, err := addFontFile(config, path)
+	if err != nil {
+		return err
 	}
 	if family != "" {
 		if len(names) == 0 {
 			return errors.New("mygo: cannot add font: no family name")
 		}
 		if !strings.EqualFold(names[0], family) && !addFamily(config, path, family) ||
-			!e.giveFamilies(config, path, []string{family}) {
+			!giveFamilies(config, path, []string{family}) {
 			return errors.New("mygo: cannot add font under another family name")
 		}
 		// Listed under the name the app gave it, which is the one it uses.
 		e.appFamily[strings.ToLower(family)] = names[0]
 		e.names = append(e.names, family)
 	} else {
-		if !e.giveFamilies(config, path, names) {
+		if !giveFamilies(config, path, names) {
 			return errors.New("mygo: cannot add font")
 		}
 		for _, name := range names {
@@ -1479,7 +1843,52 @@ func (e *pangoEngine) register(data []byte, family string) error {
 	}
 	clear(e.descs)
 	clear(e.hanFamilies)
+	e.clearFastCaches()
 	return nil
+}
+
+// fcAppFonts is what engines share of the app's fonts in fontconfig: its
+// current configuration belongs to the process, not to an engine, so an
+// engine (as each Tester has one) finds a file another added there rather
+// than adding it again, which grew the configuration with every engine
+// (#1944). files are the own families of each file added; given the
+// families the app gave each, their own when it gave none, by any engine,
+// as the faces they are found under are the process's; ownOf the own
+// families of each face that a family the app gives other files is taken
+// from (takeFamilies). mu is held while an engine reads or edits the
+// faces of the app's fonts.
+var fcAppFonts struct {
+	mu    sync.Mutex
+	files map[fcAppFile][]string
+	given map[fcAppFile][]string
+	ownOf map[uintptr][]string
+}
+
+type fcAppFile struct {
+	config uintptr
+	path   string
+}
+
+// addFontFile adds a file of the app's fonts to a fontconfig
+// configuration, once, and returns the own families of its faces.
+// fcAppFonts.mu is held.
+func addFontFile(config uintptr, path string) ([]string, error) {
+	key := fcAppFile{config, path}
+	if names, ok := fcAppFonts.files[key]; ok {
+		return names, nil
+	}
+	if pangoLib.fcConfigAppFontAddFile(config, path) == 0 {
+		return nil, errors.New("mygo: cannot add font: not a font fontconfig reads")
+	}
+	// Read before takeFamilies edits the faces' families.
+	names := fontFamilies(config, path)
+	if fcAppFonts.files == nil {
+		fcAppFonts.files = map[fcAppFile][]string{}
+		fcAppFonts.given = map[fcAppFile][]string{}
+		fcAppFonts.ownOf = map[uintptr][]string{}
+	}
+	fcAppFonts.files[key] = names
+	return names, nil
 }
 
 // givenFamily marks the faces addFamily adds, with the family they are
@@ -1527,28 +1936,38 @@ func addFamily(config uintptr, path, family string) bool {
 
 // giveFamilies notes families the app gives a file of its fonts, and takes
 // them from the own families of the files it gave others (takeFamilies).
-func (e *pangoEngine) giveFamilies(config uintptr, path string, families []string) bool {
+// An engine registering the app's fonts after another, as each Tester's
+// does, gives none the other did not, and edits no face: were the
+// families given an engine's, it would give the faces their own families
+// back until it registered the files that take them, as another engine
+// may be matching fonts against them. fcAppFonts.mu is held.
+func giveFamilies(config uintptr, path string, families []string) bool {
+	key := fcAppFile{config, path}
 	for _, f := range families {
-		if !slices.ContainsFunc(e.given[path], func(g string) bool { return strings.EqualFold(g, f) }) {
-			e.given[path] = append(e.given[path], f)
+		if !slices.ContainsFunc(fcAppFonts.given[key], func(g string) bool { return strings.EqualFold(g, f) }) {
+			fcAppFonts.given[key] = append(fcAppFonts.given[key], f)
 		}
 	}
-	return e.takeFamilies(config)
+	return takeFamilies(config)
 }
 
 // takeFamilies leaves a family the app gives to the files it gave it: the
 // faces of other files, of their own family, are no longer found under it,
 // but under the families the app gave them, so the faces of a family
 // that declare the same weight, as Selawik's Light and Semilight, are
-// told apart whichever the app registers first (#1224).
-func (e *pangoEngine) takeFamilies(config uintptr) bool {
+// told apart whichever the app registers first (#1224). fcAppFonts.mu is
+// held.
+func takeFamilies(config uintptr) bool {
 	l := &pangoLib
 	set := l.fcConfigGetFonts(config, fcSetApplication)
 	if set == nil || set.nfont <= 0 || l.fcPatternDel == nil {
 		return false
 	}
 	taken := map[string]bool{}
-	for _, families := range e.given {
+	for file, families := range fcAppFonts.given {
+		if file.config != config {
+			continue
+		}
 		for _, f := range families {
 			taken[strings.ToLower(f)] = true
 		}
@@ -1559,19 +1978,13 @@ func (e *pangoEngine) takeFamilies(config uintptr) bool {
 			l.fcPatternGetString(p, givenFamily, 0, &given) == fcResultMatch {
 			continue
 		}
-		gave := e.given[cString(file)]
+		gave := fcAppFonts.given[fcAppFile{config, cString(file)}]
 		if len(gave) == 0 {
 			continue
 		}
-		own, edited := e.ownOf[p]
+		own, edited := fcAppFonts.ownOf[p]
 		if !edited {
-			for n := int32(0); ; n++ {
-				var family *byte
-				if l.fcPatternGetString(p, "family", n, &family) != fcResultMatch {
-					break
-				}
-				own = append(own, cString(family))
-			}
+			own = patternFamilies(p)
 		}
 		keep := slices.DeleteFunc(slices.Clone(own), func(f string) bool {
 			return taken[strings.ToLower(f)] && !slices.ContainsFunc(gave, func(g string) bool { return strings.EqualFold(g, f) })
@@ -1579,10 +1992,14 @@ func (e *pangoEngine) takeFamilies(config uintptr) bool {
 		if len(keep) == len(own) && !edited {
 			continue
 		}
-		e.ownOf[p] = own
+		fcAppFonts.ownOf[p] = own
 		if len(keep) == 0 {
 			// Found under a family the app gave it, as its faces are.
 			keep = gave[:1]
+		}
+		// Edited so before, by this engine or another.
+		if edited && slices.Equal(patternFamilies(p), keep) {
+			continue
 		}
 		l.fcPatternDel(p, "family")
 		l.fcPatternDel(p, "familylang")
@@ -1593,6 +2010,19 @@ func (e *pangoEngine) takeFamilies(config uintptr) bool {
 		}
 	}
 	return true
+}
+
+// patternFamilies returns the families a fontconfig pattern lists.
+func patternFamilies(p uintptr) []string {
+	l := &pangoLib
+	var families []string
+	for n := int32(0); ; n++ {
+		var family *byte
+		if l.fcPatternGetString(p, "family", n, &family) != fcResultMatch {
+			return families
+		}
+		families = append(families, cString(family))
+	}
 }
 
 // fontFamilies returns the own families of the app's fonts from a file.
@@ -1641,8 +2071,28 @@ func (e *pangoEngine) forgetFonts() {
 	}
 	clear(e.scaled)
 	clear(e.fonts)
+	e.clearFastCaches()
 	e.dropScratch()
 }
 
 // releaseFonts releases the Pango fonts of the Fonts nothing refers to.
-func (e *pangoEngine) releaseFonts() { e.releaseDead(pangoLib.gObjectUnref) }
+func (e *pangoEngine) releaseFonts() { e.releaseDead(pangoUnref) }
+
+// close releases what the engine holds of Pango and cairo once its System
+// is unreachable (engineCloser): its cairo fonts, its Pango fonts, its
+// font descriptions, its context and its font map, and with it the
+// thread fontconfig started for the font map (#1902). The PangoLanguages
+// are Pango's, which keeps them for good, and the app's fonts are in
+// fontconfig's configuration, which every engine shares.
+func (e *pangoEngine) close() {
+	l := &pangoLib
+	e.forgetFonts()
+	e.closeFonts(pangoUnref)
+	for _, d := range e.descs {
+		l.descFree(d)
+	}
+	clear(e.descs)
+	pangoUnref(e.context)
+	pangoUnref(e.fontMap)
+	e.context, e.fontMap = 0, 0
+}

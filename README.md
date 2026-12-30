@@ -6,10 +6,9 @@ A 股「涨停板」盯盘终端，Go 实现。**只依赖通达信免费行情�
 原为 Python 版（`zt_gui.py` / `zt_monitor.py`），本仓库是它的**整体 Go 迁移**：判定口径逐字段对齐，
 用跨语言夹具对拍，换语言不改结论。
 
-**当前版本 v0.11**（2026-12-02）｜ 完整操作与设计说明：**[docs/操作说明.md](docs/操作说明.md)**
-预编译二进制：见 [Releases](releases)（Windows x86_64、macOS arm64 + x86_64，带 SHA-256）
-v0.11 相对 v0.1：板块热度新增「行业板块」并把「概念100日走势」改名为「板块走势」（三档各前 25、14 列、按今日涨幅排序）、
-通达信行业维度由三级改**二级**、修掉"收盘后启动涨停列表只有几只"（详见 [操作说明 §12.1](docs/操作说明.md)）
+**[预发布版 v0.12.0-beta.1](https://github.com/wyyjbg/ztgui-go/releases/tag/v0.12.0-beta.1)** · [稳定版 v0.11](https://github.com/wyyjbg/ztgui-go/releases/tag/v0.11) · [更新日志](CHANGELOG.md) · [操作说明](docs/操作说明.md)
+
+本次预发布将九个页签迁移至 MyGo 1.0，改进分时断线恢复、切股、表格排序和搜索。提供 Windows x86_64、Windows ARM64、macOS 双架构包及 SHA-256 校验文件。
 
 ---
 
@@ -31,8 +30,8 @@ v0.11 相对 v0.1：板块热度新增「行业板块」并把「概念100日走
 
 ## 技术栈
 
-- **Go 1.27.3+**（实测 go1.27.4），**无 cgo**（`CGO_ENABLED=0`），`vendor/` 依赖快照 ⇒ 断网可编译
-- 界面默认 **MyGo**（原生自绘：Windows=D3D11、macOS=Metal，经 purego 绑定，不要 WebView2）；
+- **Go 1.27.3+**（实测 go1.27.5），**无 cgo**（`CGO_ENABLED=0`），`vendor/` 依赖快照 ⇒ 断网可编译
+- 界面默认 **MyGo v1.0.0-beta.19**（原生自绘：Windows=D3D11、macOS=Metal，经 purego 绑定，不要 WebView2）；
   另有 `-tags wailsui` 的 **Wails/WebView2** 回滚口，靠编译标签切换，引擎与绑定完全不分支
 - 行情协议自行实现（五档 0x053e / 日K 0x052d / 分时 0x0fb4 / 逐笔 0x0fb5 / 名称表 0x0450 / 板块文件 0x02c5+0x06b9 / 板块指数 880xxx）
 - 展示口径集中在 `goapp/internal/present`（表、列、单元格文本、排序语义），两个界面共用同一份
@@ -41,10 +40,10 @@ v0.11 相对 v0.1：板块热度新增「行业板块」并把「概念100日走
 
 | 平台 | 状态 |
 |---|---|
-| Windows x86_64 | ✅ 主用平台（控制台版 + 无窗口版 + 回滚口） |
-| macOS arm64（Apple Silicon） | ✅ 从 Windows 交叉编译并打包（Mach-O 架构、编译标签、zip 执行位都自证过），**已在 MacBook M4 上实际运行过** |
+| Windows x86_64 | 提供原生界面和控制台程序。可另行编译 Wails 版本 |
+| macOS arm64（Apple Silicon） | 交叉编译并检查包结构，本次预发布尚未实机验证 |
 | macOS x86_64（Intel） | 同一个包里另一颗二进制：编译与包结构自证过，**尚未在 Intel Mac 上实测** |
-| Windows ARM64 | 可编：`scripts/package.ps1 -WindowsArm64` |
+| Windows ARM64 | 提供原生界面程序，尚未实机验证 |
 | Linux | 代码无 Linux 专属分支（MyGo 有 linux 后端），缺一次真机验证，故未打包 |
 
 没有 cgo 是交叉编译成立的前提：界面库在运行时绑定系统图形 API，不是编译期链接 C 库。
@@ -52,7 +51,7 @@ v0.11 相对 v0.1：板块热度新增「行业板块」并把「概念100日走
 ## 快速开始
 
 ```powershell
-# Windows：下载 Releases 里的 zip，解压到任意可写目录，双击 run.cmd
+# Windows 下载对应架构的 zip，解压到可写目录，双击 run.cmd。以下控制台命令适用于 x86_64。
 bin\ztgui.exe --version      # 确认版本
 bin\ztgui.exe --smoke -v     # 验站点链路（连接 → 证券列表 → 五档 → 日K → 分时）
 bin\ztgui-gui.exe            # 起界面
@@ -69,8 +68,16 @@ xattr -d com.apple.quarantine run.command bin/ztgui-arm64 bin/ztgui-x86_64
 
 ```powershell
 cd goapp
-go build -tags production -o bin/ztgui-gui.exe .      # 必须带 -tags production
+go build -trimpath -tags "production mygo_noinspector" -ldflags "-H windowsgui -s -w -X github.com/egoist/mygo.production=1" -o bin/ztgui-gui.exe .
 ```
+
+正式打包可从仓库根目录运行 `./scripts/package.ps1 -SkipWails`，仅分发 MyGo 界面。去掉 `-SkipWails` 会同时打包 Windows x86_64 的 Wails 回滚程序。加 `-WindowsArm64` 可生成独立的 Windows ARM64 包。
+
+当前主程序使用 [MyGo 1.0 保留式界面](https://github.com/egoist/mygo/blob/v1.0.0-beta.19/docs/ui/migration.md)。依赖固定在预发布版 v1.0.0-beta.19，构建使用仓库内的 vendor。历史原型 spike 和 0.10 API 清单仅供对照。
+
+窗口挂载时创建顶栏、页签和页脚，切页仅替换内容区。后台取数通过窗口上下文提交，表格按业务主键同步选中项，图表收到新数据或指针事件时重绘。运行 `go test ./internal/uiapp -run TestRetained` 可验证跨线程刷新、搜索、切股、排序、滚动位置和九个页签的交互。
+
+MyGo 界面按行情版本更新列表，搜索直接过滤最近的快照。切股时清空上一只股票的图表，后台只保留最新的待加载请求。日志保留最近 5,000 行，向上翻阅时暂停跟随。关闭窗口会停止订阅和扫描，并给后台请求和缓存保存留出最多 5 秒。
 
 ## 仓库结构
 
@@ -105,14 +112,14 @@ powershell -File scripts/package.ps1     # 打 Windows + macOS 发布包（自�
 前端另有三套 `.mjs` 自检（需要 Node，无 node_modules），只覆盖 Wails 那套 HTML/JS；
 MyGo 界面的等价自检在 Go 里（`goapp/internal/uiapp/*_test.go`，用 headless 渲染器真画一帧再数像素）。
 
-## 已知限制（v0.11）
+## 已知限制
 
-- macOS arm64 已在 MacBook M4 上运行过；**Intel（x86_64）那颗仍未在真机实测**（构建机是 Windows）；
+- 本次预发布尚未在 macOS 或 Windows ARM64 实机上运行。
 - 盘中逐笔命令对**当天**常返回 0 笔，故「开板」列盘中走 1 分钟分时下限口径，收盘后才用逐笔重建；
 - 免费行情的快照粒度不是毫秒级 tick；
 - `seal_minutes` 跨午的算法与 Python 版尚未统一（要两边同步改，没同步前不动）；
-- 列头没有排序入口（默认序由后端定）；叠加对比只有板块走势页有；
-- 开屏要先跑一遍全市场日线涨停池（实测 245 秒）才算晋级率/周期那两页的分母，涨停表排在它后面 —— 收盘后启动头几分钟表里东西少，几分钟后自动补齐；
+- 涨停列表和周期相位支持点击列头排序。
+- 首次启动需要加载全市场涨停池，晋级率和周期数据可能需要几分钟才会完整显示。
 - 与 Python 版并跑时行业这一列层级不同（Go 二级 / Python 三级，已在开发记录 `扫尾清单.md` 登记；那份是过程文档，不随发布仓库分发）。
 
 详见 [docs/操作说明.md §10](docs/操作说明.md)。

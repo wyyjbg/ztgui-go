@@ -10,6 +10,7 @@ package uiapp
 // 三条缺一条就会重演那次「看着像起来了其实是空壳」。
 
 import (
+	"dingpan/internal/present"
 	"fmt"
 	"image"
 	"image/png"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,14 +41,14 @@ func fakeRows(n int) []map[string]any {
 }
 
 func tableTester(u *uiRuntime) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
+	return ui.NewTester(func() {
 		// 与真界面一样先把主题染成深色：不染的话 t.Text 是浅色主题的近黑，
 		// 「有没有画出字」就会按错颜色判（这个测试第一次跑就是这么假失败的）。
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Children(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
 			// 与 view.go 里主区那一层同构：Row + Grow(1) + AlignItems(Stretch)
-			ui.Row(c).Grow(1).Gap(0).AlignItems(ui.Stretch).Children(func() {
-				u.drawTable(c, tableOpts{table: "row", sortable: true})
+			ui.Row().Style(s.Grow(1), s.Gap(0), s.Align(s.Stretch)).Children(func() {
+				u.drawTable(tableOpts{table: "row", sortable: true})
 			})
 		})
 	}, 1520, 920)
@@ -56,18 +58,29 @@ func tableTester(u *uiRuntime) *ui.Tester {
 // 直接按 spike 原型那样建一张表。它把问题切两半：
 //
 //	这张过 → 是我们适配器/用法的问题；这张也不过 → 是 headless Tester 与 Table 的组合问题。
+func tableIndices(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
 func TestMinimalTablePaints(t *testing.T) {
-	ls := ui.ListState{RowHeight: 22, Key: func(i int) any { return i }}
+
+	var ls *ui.ListElement[int, int]
 	calls := 0
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
 		cols := []ui.TableColumn{{Title: "代码", ID: "code", Width: 90}, {Title: "名称", ID: "name", Width: 160}}
-		ui.Column(c).Fill().Children(func() {
-			ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-				el := ui.Table(c, &ls, cols, 241, func(row, col int) {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.Align(s.Stretch)).Children(func() {
+
+				el := ui.Table(tableIndices(241), func(i int) int { return i }, cols, func(row, col int) {
 					calls++
-					ui.Text(c, fmt.Sprintf("行%d列%d", row, col))
+					ui.Textf("行%d列%d", row, col)
 				})
-				el.Grow(1)
+
+				ls = el.RowHeight(22).Style(s.Grow(1)).Rows
 			})
 		})
 	}, 1520, 920)
@@ -112,37 +125,38 @@ func TestMinimalTablePaintsVariants(t *testing.T) {
 		{"全开（=我们的适配器）", true, true, true, true},
 	} {
 		t.Run(v.name, func(t *testing.T) {
-			sortO := ui.SortOrder{}
-			sel := -1
-			ls := ui.ListState{RowHeight: 22}
-			if v.stringKey {
-				ls.Key = func(i int) any { return fmt.Sprintf("%06d", i) }
-			} else {
-				ls.Key = func(i int) any { return i }
-			}
-			if v.setSort {
-				ls.Sort = &sortO
-			}
-			if v.setSel {
-				ls.Selected = &sel
+			var ls *ui.ListElement[int, any]
+			key := func(i int) any {
+				if v.stringKey {
+					return fmt.Sprintf("%06d", i)
+				}
+				return i
 			}
 			calls := 0
-			tt := ui.NewTester(func(c *ui.Context) {
+			tt := ui.NewTester(func() {
 				if v.setTheme {
-					applyBrandTheme(c)
+					applyBrandTheme()
 				}
 				bg, fg := ColBG, ColFG
 				if !v.setTheme {
-					bg, fg = ui.RGB(0xFF, 0xFF, 0xFF), ui.RGB(0x20, 0x20, 0x20)
+					bg, fg = s.RGB(0xFF, 0xFF, 0xFF), s.RGB(0x20, 0x20, 0x20)
 				}
 				cols := []ui.TableColumn{{Title: "代码", ID: "code", Width: 90}, {Title: "名称", ID: "name", Width: 160}}
-				ui.Column(c).Fill().Children(func() {
-					ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-						el := ui.Table(c, &ls, cols, 241, func(row, col int) {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					ui.Row().Style(s.Grow(1), s.Align(s.Stretch)).Children(func() {
+
+						el := ui.Table(tableIndices(241), key, cols, func(row, col int) {
 							calls++
-							ui.Text(c, fmt.Sprintf("行%d列%d", row, col))
+							ui.Textf("行%d列%d", row, col)
 						})
-						el.Grow(1)
+
+						if v.setSort {
+							el.Sort(ui.NewSignal(ui.SortOrder{}))
+						}
+						if v.setSel {
+							el.Select(ui.NewSignal[any](-1))
+						}
+						ls = el.RowHeight(22).Style(s.Grow(1)).Rows
 					})
 				})
 				_ = bg
@@ -194,25 +208,24 @@ func TestAdapterTableBisect(t *testing.T) {
 			u := &uiRuntime{m: newModel(nil, nil)}
 			u.m.grid.SetAll(fakeRows(241))
 			g := u.m.grid
-			st := u.m.listOf("raw")
-			tt := ui.NewTester(func(c *ui.Context) {
-				applyBrandTheme(c)
-				ui.Column(c).Fill().Gap(0).Children(func() {
-					ui.Row(c).Grow(1).Gap(0).AlignItems(ui.Stretch).Children(func() {
+			st := u.m.listOf("row")
+			tt := ui.NewTester(func() {
+				applyBrandTheme()
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+					ui.Row().Style(s.Grow(1), s.Gap(0), s.Align(s.Stretch)).Children(func() {
 						if raw {
 							cols := make([]ui.TableColumn, 0, len(g.Cols))
 							for _, col := range g.Cols {
 								cols = append(cols, ui.TableColumn{Title: col.Title, ID: col.Key, Width: pxWidth(col.Width)})
 							}
-							st.ls.RowHeight = 20
-							st.ls.Key = func(row int) any { return g.KeyOf(g.Rows()[row]) }
-							el := ui.Table(c, &st.ls, cols, g.Visible(), func(row, col int) {
-								ui.Text(c, fmt.Sprintf("r%d c%d", row, col))
+							el := ui.Table(g.Rows(), g.KeyOf, cols, func(row present.Row, col int) {
+								ui.Textf("r%s c%d", g.KeyOf(row), col)
 							})
-							el.Grow(1)
+							st.ls = el.RowHeight(20).Rows
+							el.Style(s.Grow(1))
 							return
 						}
-						u.drawTable(c, tableOpts{table: "row", sortable: true})
+						u.drawTable(tableOpts{table: "row", sortable: true})
 					})
 				})
 			}, 1520, 920)
@@ -274,20 +287,20 @@ func TestTableRowLayoutHasVisibleRows(t *testing.T) {
 	// Tester 里一帧 = 先 build（拿不到布局高度，Visible 还是 0..-1）再 paint（这时才回调 cell builder）。
 	// 所以要看「上一帧的单元格有没有真的画」，必须再走一帧。
 	tt.Frame()
-	u.cellsPainted = 0
+	before := u.cellsBuilt
 	tt.Frame()
 
 	st := u.m.listOf("row")
 	first, last := st.ls.Visible()
-	t.Logf("布局后：可见行=%d..%d cell 回调次数=%d", first, last, u.cellsPainted)
+	t.Logf("布局后：可见行=%d..%d cell 回调次数=%d", first, last, u.cellsBuilt)
 	if last < first {
 		t.Fatalf("表格视口里没有行（可见行=%d..%d）：这就是那次「只有表头没有 body」的现场", first, last)
 	}
 	if last-first < 5 {
 		t.Errorf("视口里只有 %d 行，不像 920 高窗口该有的样子（first=%d last=%d）", last-first+1, first, last)
 	}
-	if !u.cellSeen {
-		t.Errorf("cell 构建回调一次都没被调用：MyGo 没走到我们的单元格")
+	if u.cellsBuilt == 0 || before != u.cellsBuilt {
+		t.Errorf("表格首次挂载应创建单元格，静止帧不应重建单元格")
 	}
 }
 

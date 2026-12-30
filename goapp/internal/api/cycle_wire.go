@@ -515,7 +515,13 @@ func (w *cycleWiring) ConceptsOf(code string) []string {
 
 // ---------------- LiveSource / AvgSource ----------------
 
-func (w *cycleWiring) LiveRows() []map[string]any { return w.live }
+func (w *cycleWiring) LiveRows() []map[string]any {
+	// 冷缓存算周期可能跨过首轮扫描，算辨识度时再看一次已发布的行。
+	if len(w.live) == 0 {
+		w.live = w.s.Rows()
+	}
+	return w.live
+}
 
 func (w *cycleWiring) StockName(code string) string {
 	eng := w.s.engine()
@@ -546,14 +552,18 @@ func (w *cycleWiring) AvgBars(count int) []map[string]any {
 	memo, at, memoKey := s.avgMemo, s.avgMemoAt, s.avgMemoKey
 	s.mu.Unlock()
 	imm := cycleDayImmutable(date)
-	if memo != nil && memoKey == key && (imm || time.Since(at) < 300*time.Second) {
+	if len(memo) > 0 && memoKey == key && (imm || time.Since(at) < 300*time.Second) {
 		w.st.addAvg(time.Since(t0).Milliseconds(), false)
 		return memo
 	}
 	// 走 TDXSource 的同一把锁（复盘 §7-C2）：以前这里裸用 s.cli，会和扫描循环的五档串包。
 	raw, err := w.s.srcBars(1, "880003", 9, 0, count)
 	w.st.addAvg(time.Since(t0).Milliseconds(), err == nil && len(raw) > 0)
-	if err != nil {
+	if err != nil || len(raw) == 0 {
+		// 同一目标日允许保留已读到的指数，不把空结果写成盘后终值。
+		if memoKey == key {
+			return memo
+		}
 		return nil
 	}
 	out := make([]map[string]any, 0, len(raw))
@@ -574,8 +584,11 @@ func (w *cycleWiring) AvgBars(count int) []map[string]any {
 // 2026-12-01 审计：快照 memo 的比对写的是 `s.opts.Date` ⇒ 生产里恒为空 ⇒ **32 趟快照一次都没复用**
 // （每趟白重算 269 个概念的查表 + 打一次 880003）。
 func (s *EngineSource) effectiveDate() string {
-	if s.opts.Date != "" {
-		return s.opts.Date
+	s.mu.Lock()
+	date := s.opts.Date
+	s.mu.Unlock()
+	if date != "" {
+		return date
 	}
 	if eng := s.engine(); eng != nil && eng.Opts.Date != "" {
 		return eng.Opts.Date
@@ -644,15 +657,37 @@ func (s *EngineSource) CycleSnapshot(days int, minStrength float64) map[string]a
 // 不会让三页看到比「5 分钟一算」的常规节奏更旧的数据。
 const cycleSnapshotMemoTTL = 60 * time.Second
 
+// NativeAverage 让情绪温度页先拿到平均股价，不必等待涨停池全市场扫描。
+func NativeAverage(a *App) []map[string]any {
+	if s, ok := a.src.(*EngineSource); ok {
+		return (&cycleWiring{s: s}).AvgBars(65)
+	}
+	return nil
+}
+
+// NativeCycle 只消费已发布的行情。扫描尚在启动时同样禁止预跑。
+func NativeCycle(a *App, days int) map[string]any {
+	if s, ok := a.src.(*EngineSource); ok {
+		return s.cycleSnapshot(days, 0, true)
+	}
+	return a.CycleSnapshot(days, 0)
+}
+
 // cycleSnapshot 真正的实现。`skipPreheat=true` 用于**开屏那一趟**：不为了辨识度去预跑
 // 一轮全市场五档（那是十几秒），这一趟只出 相位/温度/平均股价，辨识度留空，
 // 等第一轮行情到手后照常补上。CLI 的 `--cycle` 走的是上面那个入口，行为不变。
 func (s *EngineSource) cycleSnapshot(days int, minStrength float64, skipPreheat bool) map[string]any {
+	if days <= 0 {
+		days = 20
+	}
+	// 主循环和界面可同时请求同一份周期数据，只让一方触发全市场扫描。
+	s.cycleComputeMu.Lock()
+	defer s.cycleComputeMu.Unlock()
 	t0 := time.Now()
 	// memo：只有在「同一交易日」「那份里辨识度算过（不是开屏那趟的空壳）」时才复用。
 	// 交易日比对用 effectiveDate()，不是 opts.Date（没传 --date 时它是空串 ⇒ 生产里从来没命中过）。
 	s.mu.Lock()
-	memo, memoAt, memoOK := s.lastCycleOut, s.lastCycleOutAt, s.lastCycleIdent
+	memo, memoAt, memoOK := s.lastCycleOut, s.lastCycleOutAt, s.lastCycleIdent && s.lastCycleDays == days && s.lastCycleStrength == minStrength
 	s.mu.Unlock()
 	if memoOK && memo != nil && time.Since(memoAt) < cycleSnapshotMemoTTL &&
 		strOf(memo["date"]) == s.effectiveDate() {
@@ -667,12 +702,9 @@ func (s *EngineSource) cycleSnapshot(days int, minStrength float64, skipPreheat 
 		empty["error"] = "引擎未启动"
 		return empty
 	}
-	if days <= 0 {
-		days = 20
-	}
 	w := s.newWiring()
 	if len(w.live) == 0 {
-		if skipPreheat {
+		if skipPreheat || s.scanLoopRunning() {
 			s.logf("还没跑过行情：这一趟只算相位/温度（辨识度的候选池要行情行，第一轮跑完自动补）")
 		} else {
 			// 与 Python cycle_report 的行为一致：先跑一轮行情，否则辨识度的候选池是空的
@@ -742,9 +774,10 @@ func (s *EngineSource) cycleSnapshot(days int, minStrength float64, skipPreheat 
 	}
 	s.saveCycleKline() // 这轮真取过板块日K 才写盘（下一进程启动就不用再发那 269 个包）
 	// memo 只存**算过辨识度**的那份（有行情行）；开屏那趟是空壳，复用它会让辨识度页一直空着。
-	if len(w.live) > 0 {
+	if len(w.live) > 0 && len(res.Avg) > 0 && res.Err == "" {
 		s.mu.Lock()
 		s.lastCycleOut, s.lastCycleOutAt, s.lastCycleIdent = out, time.Now(), true
+		s.lastCycleDays, s.lastCycleStrength = days, minStrength
 		s.mu.Unlock()
 	}
 	return out

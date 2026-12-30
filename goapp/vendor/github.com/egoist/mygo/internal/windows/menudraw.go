@@ -4,9 +4,11 @@ package windows
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"unicode"
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/platform"
@@ -63,6 +65,7 @@ var (
 const (
 	menuItemHeight      = 32
 	menuSeparatorHeight = 9
+	menuMinWidth        = 96 // WinUI's FlyoutThemeMinWidth, so menus of short labels aren't narrow strips
 	menuInset           = 4  // the highlight from the menu's sides
 	menuItemMargin      = 2  // the highlight from the item's top and bottom
 	menuEdge            = 2  // the menu's padding above its first item and below its last
@@ -274,6 +277,83 @@ func (b *Backend) menuBrush(color uint32) uintptr {
 type menuFonts struct {
 	text, accel, glyphs uintptr
 	fluent              bool // the glyphs are Segoe Fluent Icons'
+	// cjk are the faces of labels in Chinese, Japanese or Korean, by name,
+	// made as labelFont first needs them, where the labels are in Segoe UI
+	// Variable; nil elsewhere. cjkFont is their LOGFONT, langs the app's and
+	// user's display languages, which choose the face of Han (cjkFace).
+	cjk     map[string]uintptr
+	cjkFont logFont
+	langs   []string
+}
+
+// labelFont returns the font of a label: the text's, but for a label in
+// Chinese, Japanese or Korean where the text is Segoe UI Variable, which
+// has none of their glyphs. GDI drew those in the fonts Windows links, and
+// at 125% and 150% drew a label's first character larger than the rest;
+// the label is drawn in the face Windows links for its script instead, at
+// the text's size.
+func (f menuFonts) labelFont(label string) uintptr {
+	if f.cjk == nil {
+		return f.text
+	}
+	face := cjkFace(label, f.langs)
+	if face == "" {
+		return f.text
+	}
+	if font, ok := f.cjk[face]; ok {
+		return font
+	}
+	lf := f.cjkFont
+	lf.FaceName = [32]uint16{}
+	copy(lf.FaceName[:], utf16z(face))
+	font, _, _ := procCreateFontIndirectW.Call(uintptr(unsafe.Pointer(&lf)))
+	if !fontFace(font, face) {
+		procDeleteObject.Call(font)
+		font = f.text
+	}
+	f.cjk[face] = font
+	return font
+}
+
+// cjkFace is the face of a label with Chinese, Japanese or Korean
+// characters, "" for one without: Japanese for kana, Korean for Hangul,
+// and for Han alone the face of the first of those languages among the
+// user's display languages, Simplified Chinese's when none is.
+func cjkFace(label string, langs []string) string {
+	han := false
+	for _, r := range label {
+		switch {
+		case unicode.In(r, unicode.Hiragana, unicode.Katakana):
+			return "Yu Gothic UI"
+		case unicode.Is(unicode.Hangul, r):
+			return "Malgun Gothic"
+		case unicode.Is(unicode.Han, r):
+			han = true
+		}
+	}
+	if !han {
+		return ""
+	}
+	for _, l := range langs {
+		l = strings.ToLower(l)
+		switch {
+		case langHas(l, "ja"):
+			return "Yu Gothic UI"
+		case langHas(l, "ko"):
+			return "Malgun Gothic"
+		case langHas(l, "zh-hant"), langHas(l, "zh-tw"), langHas(l, "zh-hk"), langHas(l, "zh-mo"):
+			return "Microsoft JhengHei UI"
+		case langHas(l, "zh"):
+			return "Microsoft YaHei UI"
+		}
+	}
+	return "Microsoft YaHei UI"
+}
+
+// langHas reports whether a lowercased BCP 47 tag is prefix or starts with
+// prefix followed by a subtag separator, so "kok-in" does not match "ko".
+func langHas(tag, prefix string) bool {
+	return tag == prefix || strings.HasPrefix(tag, prefix+"-")
 }
 
 // logFont is LOGFONTW.
@@ -302,7 +382,8 @@ type nonClientMetrics struct {
 // pixels for the labels and 12 for the shortcuts, scaled by the size of
 // text of Accessibility as the menu font is, where the menu font of the
 // system is Segoe UI: Segoe UI Variable is what WinUI's text is on Windows
-// 11, its CJK glyphs and the rest through the fonts Windows links.
+// 11, the rest through the fonts Windows links, but for labels in Chinese,
+// Japanese or Korean, which labelFont draws in the face linked for them.
 //
 // Where the menu font is another family, as Microsoft YaHei UI is on
 // Chinese Windows, the labels keep it, at those sizes: its Latin letters
@@ -352,6 +433,11 @@ func (b *Backend) menuFace(dpi int) menuFonts {
 	}
 	f := menuFonts{text: font(menuLabelSize, "Segoe UI Variable Text", segoe),
 		accel: font(menuAccelSize, "Segoe UI Variable Small", true)}
+	if segoe && fontFace(f.text, "Segoe UI Variable Text") {
+		f.cjk, f.cjkFont = map[string]uintptr{}, lf
+		f.cjkFont.Height = int32(math.Round(float64(lf.Height) * menuLabelSize / 12))
+		f.langs = append(slices.Clone(b.languages), appController{}.PreferredLanguages()...)
+	}
 	size := -toPx(menuGlyphSize, dpi)
 	f.glyphs, f.fluent = createFont(size, "Segoe Fluent Icons"), true
 	if !fontFace(f.glyphs, "Segoe Fluent Icons") {
@@ -371,6 +457,11 @@ func (b *Backend) menuFace(dpi int) menuFonts {
 func (b *Backend) dropMenuFonts() {
 	for _, f := range b.menuFonts {
 		procDeleteObject.Call(f.text)
+		for _, font := range f.cjk {
+			if font != f.text {
+				procDeleteObject.Call(font)
+			}
+		}
 		procDeleteObject.Call(f.accel)
 		procDeleteObject.Call(f.glyphs)
 	}
@@ -461,8 +552,17 @@ func textWidth(dc, font uintptr, text string) int32 {
 	return r.Right - r.Left
 }
 
+// menuDPI is the DPI of the items of the menus hwnd shows: that of the
+// popup showing (trackPopup), or else of hwnd, a menu bar's window.
+func (b *Backend) menuDPI(hwnd uintptr) int {
+	if b.popupDPI != 0 {
+		return b.popupDPI
+	}
+	return dpiOf(hwnd)
+}
+
 func (b *Backend) measureItem(hwnd uintptr, l *menuLook, mis *measureItemStruct) {
-	dpi := dpiOf(hwnd)
+	dpi := b.menuDPI(hwnd)
 	top, bottom := l.padding(dpi)
 	l.dpi = dpi
 	if l.separator {
@@ -477,7 +577,7 @@ func (b *Backend) measureItem(hwnd uintptr, l *menuLook, mis *measureItemStruct)
 	// shown at the DPI by, as they drew (learnMenuExtra), and for all they
 	// need before one showed: the first menu is wider than it needs, none
 	// narrower.
-	w := b.itemWidth(l, dpi)
+	w := max(b.itemWidth(l, dpi), toPx(menuMinWidth, dpi))
 	if extra, ok := b.menuExtra[dpi]; ok {
 		w = max(w-extra, 0)
 	}
@@ -491,7 +591,7 @@ func (b *Backend) itemWidth(l *menuLook, dpi int) int32 {
 	f := b.menuFace(dpi)
 	dc, _, _ := procGetDC.Call(0)
 	defer procReleaseDC.Call(0, dc)
-	w := toPx(menuInset+menuPadding, dpi)*2 + textWidth(dc, f.text, l.label)
+	w := toPx(menuInset+menuPadding, dpi)*2 + textWidth(dc, f.labelFont(l.label), l.label)
 	if l.column {
 		w += toPx(menuMarkColumn, dpi)
 	}
@@ -532,7 +632,7 @@ func (b *Backend) learnMenuExtra(l *menuLook, dpi int, w int32) {
 }
 
 func (b *Backend) drawItem(hwnd uintptr, l *menuLook, d *drawItemStruct) {
-	dpi := dpiOf(hwnd)
+	dpi := b.menuDPI(hwnd)
 	p := b.menuPalette()
 	r := d.Item
 	b.learnMenuExtra(l, dpi, r.Right-r.Left)
@@ -623,7 +723,7 @@ func (b *Backend) drawItem(hwnd uintptr, l *menuLook, d *drawItemStruct) {
 			}
 			glyph(g, rect{right - toPx(menuChevron, dpi), r.Top, right, r.Bottom}, fore)
 		}
-		old, _, _ := procSelectObject.Call(dc, f.text)
+		old, _, _ := procSelectObject.Call(dc, f.labelFont(l.label))
 		defer procSelectObject.Call(dc, old)
 		// The text goes as far as its advance, which the item is measured
 		// by, but some glyphs' ink reaches past it: Microsoft YaHei UI's,
@@ -1100,6 +1200,15 @@ func menuProc(hwnd, m, wp, lp uintptr) uintptr {
 		// Shown, framed active again, as Firefox frames its popups once
 		// they show.
 		r := call()
+		if (*windowPos)(native(lp)).Flags&swpShowWindow != 0 {
+			// Windows 11 sometimes shows a menu without invalidating it:
+			// the flyout's snapshot (WM_PRINT) has the menu's background
+			// alone, and no WM_PAINT follows, so the menu is a blank card
+			// until the pointer enters an item, which invalidates that
+			// item and draws it. Paint it once here, as that first move
+			// would.
+			procRedrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwErase|rdwFrame|rdwUpdateNow)
+		}
 		if mw.glass && (*windowPos)(native(lp)).Flags&swpShowWindow != 0 {
 			activateMenuFrame(hwnd, true)
 		}

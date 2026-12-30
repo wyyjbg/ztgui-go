@@ -326,9 +326,11 @@ func (s *EngineSource) logNamesSample(names engine.NameMap, per map[int]int, src
 // 串行与 panic 兜底的道理照 `engine_source.go:506-511`：两个市场并发跑同一条 *tdx.Client
 // 会把请求/应答交错，站点返回被污染，每边只拿到第一页（历史上就是那个 2,000 条事故）。
 // 返回 `market → (code → name)`；拿不到任何一边就少一个键。
-func fetchSecurityNames(cli *tdx.Client) map[int]map[string]string {
+func fetchSecurityNames(cli interface {
+	SecurityNames(int, int, int) map[string]string
+}) map[int]map[string]string {
 	out := map[int]map[string]string{}
-	if cli == nil {
+	if cli == nil || cli == (*tdx.Client)(nil) {
 		return out
 	}
 	for _, mkt := range []int{0, 1} {

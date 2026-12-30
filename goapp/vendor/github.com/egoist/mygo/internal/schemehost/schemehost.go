@@ -76,8 +76,13 @@ func AppURLOf(raw, webScheme string, has func(scheme string) bool) string {
 // http://abc.myapp.localhost to myapp://abc. Other origins are returned
 // as they are.
 func AppOrigin(origin string, has func(scheme string) bool) string {
+	return AppOriginOf(origin, "http", has)
+}
+
+// AppOriginOf is AppOrigin for origins served at URLs of webScheme (WebURLOf).
+func AppOriginOf(origin, webScheme string, has func(scheme string) bool) string {
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Port() != "" || (u.Path != "" && u.Path != "/") {
+	if err != nil || u.Scheme != webScheme || u.User != nil || u.Port() != "" || (u.Path != "" && u.Path != "/") {
 		return origin
 	}
 	scheme, host, ok := AppHost(u.Hostname(), has)
@@ -119,7 +124,7 @@ func validHost(host string) bool {
 	if host == "" || len(host) > 253 {
 		return false
 	}
-	for _, label := range strings.Split(host, ".") {
+	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}

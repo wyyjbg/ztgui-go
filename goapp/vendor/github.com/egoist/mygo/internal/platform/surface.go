@@ -1,9 +1,22 @@
 package platform
 
 import (
-	"github.com/egoist/mygo/transfer"
 	"image"
+	"math"
+
+	"github.com/egoist/mygo/transfer"
 )
+
+// FramePixels returns the size in device pixels of the frames of a
+// surface of width×height DIPs, scale device pixels to a DIP. Package ui
+// draws frames of that size and the backends show them: both compute it
+// here, in float32 as ui keeps sizes: a product in float64 rounds up to
+// another pixel at fractional scales (25 DIPs at 1.2 are 30 pixels in
+// float64 and 31 in float32), and a frame of another size than the one
+// shown is drawn again.
+func FramePixels(width, height, scale float32) (int, int) {
+	return int(math.Ceil(float64(width * scale))), int(math.Ceil(float64(height * scale)))
+}
 
 // Surface is the drawing area of a window created with
 // WindowOptions.Surface, which shows content MyGo draws itself (package
@@ -55,6 +68,46 @@ type Surface interface {
 	PlaceWebViews(views []WebViewPlacement)
 }
 
+// DMABUFPresenter shows a GPU renderer's frames on a surface by the
+// DMA-BUFs holding them (Linux). Its methods run on the main thread.
+type DMABUFPresenter interface {
+	// DMABUFFormats returns the formats and modifiers of buffers the
+	// toolkit can show, which the renderer's buffers must be of.
+	DMABUFFormats() []DMABUFFormat
+	// PresentDMABUF shows b, drawn and done with by the GPU, while handling
+	// a SurfaceFrame event. It differs from the buffer presented before
+	// only within damage, in device pixels, unless damage is nil. release
+	// runs on the main thread once neither the toolkit nor the compositor
+	// reads b any more: the renderer must not draw into b, nor close its
+	// file descriptors, before. It reports false where the toolkit
+	// refused b, which then does not show: the renderer shows its frames
+	// otherwise (release runs all the same).
+	PresentDMABUF(b DMABUF, damage []image.Rectangle, release func()) bool
+}
+
+// DMABUFFormat is a format of DMA-BUFs: a DRM fourcc and modifier.
+type DMABUFFormat struct {
+	Fourcc   uint32
+	Modifier uint64
+}
+
+// DMABUF is a buffer of pixels a GPU drew, shared as file descriptors
+// that stay the renderer's: premultiplied, of Fourcc's layout with
+// Modifier's tiling, Width×Height device pixels, its rows going down.
+type DMABUF struct {
+	Fourcc        uint32
+	Modifier      uint64
+	Width, Height int
+	Planes        []DMABUFPlane
+}
+
+// DMABUFPlane is a plane of a DMA-BUF: its file descriptor, and the
+// offset and stride of its pixels in bytes.
+type DMABUFPlane struct {
+	FD             int
+	Offset, Stride uint32
+}
+
 // DamageSurface is a Surface that shows a frame drawn in memory by what
 // changed since the last one: Linux's, whose toolkit then repaints, and
 // the compositor takes, only that.
@@ -103,9 +156,12 @@ type GlassPlacement struct {
 
 // ViewSurface is a Surface that shows views of the platform's own under
 // it, as it shows web views: those of native modules (package native),
-// shown with ui.NativeView. macOS's surfaces are.
+// shown with ui.NativeView. macOS's and Windows' surfaces are.
 type ViewSurface interface {
-	// EmbedView puts view, an NSView on macOS, under the surface, hidden
+	// EmbedView puts view, an NSView on macOS, or on Windows content
+	// IDCompositionVisual::SetContent takes (an IDXGISwapChain1 made with
+	// CreateSwapChainForComposition, scaled to the element, or an
+	// IDCompositionSurface), under the surface, hidden
 	// until PlaceWebViews shows it as it shows a web view. The WebView it
 	// returns stands for it there; of its Page, only what concerns a view
 	// applies (Focus, TabInto, Close, which takes the view out of the
@@ -164,6 +220,20 @@ type FrameRateSurface interface {
 	SetFrameRate(fps float64)
 }
 
+// FrameAheadSurface is a Surface whose frames asked for take long to be
+// asked of the display, as Android's do: a RequestFrame crosses to the
+// host's UI thread before it reaches Choreographer, which asks for the
+// display's next refresh. A frame asked for after the last was presented
+// would miss the next refresh whenever that frame took most of one, and
+// frames would come at half the display's rate. While the view animates,
+// FrameAhead has the content ask for its next frame as it starts drawing
+// one, rather than once it presented it: the requests coalesce, and a
+// frame that runs late finds one frame waiting, not several.
+type FrameAheadSurface interface {
+	// FrameAhead reports whether frames are asked for as the last starts.
+	FrameAhead() bool
+}
+
 // ImmediateFrameSurface is a Surface whose RequestFrame sends a
 // SurfaceFrame at once, as Windows' does, rather than at the display's next
 // refresh: a frame due at a later refresh waits on a timer instead.
@@ -193,6 +263,23 @@ type InsetSurface interface {
 	Insets() Insets
 }
 
+// ReservedSurface is an InsetSurface parts of whose screen the system
+// keeps, and whose bars may stand in a column at a side, as iOS's do on
+// the iPhone Duo.
+type ReservedSurface interface {
+	// Reserved is what the system keeps of the content, in DIPs.
+	Reserved() Reserved
+}
+
+// Reserved is what the system keeps of a surface, whatever its insets: where
+// the screen divides in two, as a foldable's fold half-open, which the
+// content should not cross; what it occludes, as a camera in the screen;
+// and the edge its bars stand on in a column, "left" or "right", or "".
+type Reserved struct {
+	Divisions, Occlusions []RectF
+	VerticalBar           string
+}
+
 // TouchSurface is a Surface of a touch screen, whose system has more to say
 // to fingers than pixels.
 type TouchSurface interface {
@@ -202,6 +289,9 @@ type TouchSurface interface {
 	// "cut", "copy", "paste" and "selectAll", at a point in DIPs; they come as
 	// SurfaceCommand.
 	ShowEditMenu(x, y float64, actions []string)
+	// HideEditMenu takes the menu of ShowEditMenu away, as what it was
+	// for loses the focus or a finger lands elsewhere.
+	HideEditMenu()
 	// ShowMagnifier shows the system's magnifier of what is at a point in
 	// DIPs, as a finger drags a text handle, until HideMagnifier.
 	ShowMagnifier(x, y float64)
@@ -209,6 +299,29 @@ type TouchSurface interface {
 	// SetBackAvailable tells whether the content takes the system's back:
 	// without, it leaves the app, as the system's predictive back shows.
 	SetBackAvailable(on bool)
+}
+
+// PictureInPictureSurface shows system players in picture in picture.
+type PictureInPictureSurface interface {
+	// SetPictureInPicture readies player, whose video shows at frame,
+	// starting it in the background if auto; h hears it on the main thread.
+	SetPictureInPicture(player uintptr, frame RectF, auto bool, h PictureInPictureHandler)
+	// ReleasePictureInPicture lets go of player, stopping it.
+	ReleasePictureInPicture(player uintptr)
+	// TogglePictureInPicture moves player's video in or out.
+	TogglePictureInPicture(player uintptr)
+	// PictureInPictureRestored lets the system finish a restore, once the
+	// window shows the video again.
+	PictureInPictureRestored(player uintptr)
+}
+
+// PictureInPictureHandler hears a video's picture in picture.
+type PictureInPictureHandler interface {
+	// PictureInPictureChanged reports that it started or stopped.
+	PictureInPictureChanged(active bool)
+	// PictureInPictureRestore asks the app to show the video again, after
+	// which it calls PictureInPictureRestored.
+	PictureInPictureRestore()
 }
 
 // StackSurface is a Surface whose window can show the pages of a Router as
@@ -238,11 +351,28 @@ type StackSurface interface {
 	StackShown()
 }
 
+// TitleScrollSurface is a Surface whose host's bars follow the page's
+// vertical scroll, as iOS's navigation bar collapses its large title as the
+// page scrolls under it. The page's scroll views then start under the top
+// inset, their content below it, and slide under the bars.
+type TitleScrollSurface interface {
+	// TitleScrolls reports whether the bars follow the page (iOS's do;
+	// Android's, which nothing covers the page with, don't).
+	TitleScrolls() bool
+	// SetTitleScroll tells the host how far the page is scrolled down.
+	SetTitleScroll(y float64)
+}
+
 // StackScreen is a screen of a StackSurface's stack: a page of a Router,
 // Key telling it apart from the other pages.
 type StackScreen struct {
 	Key   uint64
 	Title string
+	// HideTabs tells that the bar of tabs hides while the screen shows.
+	HideTabs bool
+	// PreventPop disables swipe-back on iOS and makes the back button
+	// report SurfaceStackPopAttempt while this screen is on top.
+	PreventPop bool
 }
 
 // PluginViewSurface is a Surface that holds native views of plugins' native
@@ -258,6 +388,21 @@ type IdleSurface interface {
 	// Idle tells that no frame came for a while: the surface may give
 	// back memory that drawing frames took and freed.
 	Idle()
+}
+
+// KeyCaptureSurface is a Surface that can give the content every key
+// pressed in its window first, as a shortcut recorder records the keys
+// the user presses (ui.ShortcutRecorder): before the shortcuts of the
+// app's menus, which would otherwise run, and before the window's own
+// keys, as Alt opening Windows' menu bar or F10 Linux's. The system's
+// own keys (Cmd+Tab, Alt+Tab, the shortcuts of other apps) still go to
+// the system.
+type KeyCaptureSurface interface {
+	// CaptureKeys turns capturing on or off. While on, each key pressed
+	// comes as KeyPressed or RawKeyPressed whatever menu has it as its
+	// shortcut, and what the content took the window does nothing else
+	// with.
+	CaptureKeys(on bool)
 }
 
 // BackgroundSurface is a Surface told the color the content's frames fill
@@ -278,7 +423,9 @@ type BackgroundSurface interface {
 type FirstFrameSurface interface {
 	// FirstFrame tells that the content presented its first frame. It is
 	// called once, within the frame, before the window is told it is
-	// ready to show.
+	// ready to show, and again for the first frame presented after each
+	// SurfaceRenew, on the surface's new native objects: Android's
+	// SurfaceView holds back the window's first draw until it shows one.
 	FirstFrame()
 }
 
@@ -311,8 +458,10 @@ type TextInputState struct {
 	ShowKeyboard uint32
 }
 
-// TextTraits describe a text input to on-screen keyboards, as phones have.
-// Other platforms ignore them. Zero values are the keyboard's defaults.
+// TextTraits describe a text input to on-screen keyboards. On macOS and
+// Windows, ASCII keyboard kinds also start the input in alphanumeric mode
+// while leaving the input method available. Zero values are the keyboard's
+// defaults.
 type TextTraits struct {
 	Keyboard    KeyboardKind
 	ReturnKey   ReturnKeyKind
@@ -334,7 +483,20 @@ const (
 	KeyboardPhone
 	KeyboardURL
 	KeyboardSearch
+	// KeyboardASCII requests a keyboard capable of entering ASCII characters.
+	KeyboardASCII
 )
+
+// ASCII reports whether the kind starts in alphanumeric mode on desktops
+// that support it.
+func (k KeyboardKind) ASCII() bool {
+	switch k {
+	case KeyboardASCII, KeyboardEmail, KeyboardURL, KeyboardNumber, KeyboardDecimal, KeyboardPhone:
+		return true
+	default:
+		return false
+	}
+}
 
 // ReturnKeyKind is what the return key of an on-screen keyboard says.
 type ReturnKeyKind uint8
@@ -397,10 +559,12 @@ type SurfaceNative struct {
 	Composed bool
 	// View is the surface's NSView and Layer its layer (macOS).
 	View, Layer uintptr
-	// Widget is the surface's GtkGLArea or GtkDrawingArea, and GLArea the
-	// GtkGLArea while its render signal draws a frame with OpenGL, in the
-	// context it made current (Linux).
-	Widget, GLArea uintptr
+	// Widget is the surface's GtkWidget (Linux).
+	Widget uintptr
+	// DMABUF shows the frames a GPU renderer draws into DMA-BUFs, which
+	// the toolkit composites, or scans out, without copying them (Linux's
+	// GTK 4); nil where the surface takes frames in memory only.
+	DMABUF DMABUFPresenter
 	// Canvas is the number of the canvas's WebGL 2 context (package gl's
 	// Context.ID), current while SurfaceFrame events are handled
 	// (browsers).
@@ -515,7 +679,9 @@ const (
 	DataDrop
 	// SurfaceRenew reports that the native objects a GPU renderer draws
 	// into changed (Surface.Native), as a window of Windows composes its
-	// frames once it has web views: the content makes its renderer again.
+	// frames once it has web views: the content makes its renderer again,
+	// or, for one that outlives them (Android's EGL context), lets go of
+	// what draws into the old ones and attaches it to the new ones.
 	SurfaceRenew
 	// WebViewPress reports that Button went down at X, Y on a web view
 	// the content shows there (Surface.PlaceWebViews), which takes the
@@ -542,6 +708,9 @@ const (
 	// of StackSurface.SetStack, with its back button or a swipe: To is how
 	// many screens stay.
 	SurfaceStackPopped
+	// SurfaceStackPopAttempt reports a tap on the back button of a screen
+	// with PreventPop on iOS. ID is the screen's Key.
+	SurfaceStackPopAttempt
 	// WebViewKey reports Key with Mods, pressed in the page of WebView,
 	// which has the keyboard, and which the page left unhandled: it did
 	// not cancel it, type it into an editable element or compose with it,
@@ -574,6 +743,12 @@ const (
 	// lands, and leaves one that does to the system's mouse, whose press
 	// moves the window (Windows).
 	DragRegionAt
+	// SurfaceScrollsAt asks whether a finger dragging vertically at X, Y
+	// with motion DY (> 0 dragging down, < 0 dragging up) is taken by a
+	// scrollable or vertically draggable element of the content rather
+	// than an enclosing native sheet: WindowHandler.SurfaceEvent reports
+	// it, and changes nothing.
+	SurfaceScrollsAt
 )
 
 // EditCommands are the menu roles of edit commands, which native UI takes as
@@ -594,9 +769,16 @@ type SurfaceEvent struct {
 	// DX and DY are scroll distances in DIPs; Precise marks touchpads and
 	// other devices that scroll by pixels rather than by lines. Momentum
 	// marks scrolling that continues after the fingers leave a touchpad.
+	// Swipe marks a touchpad's scroll that may be a swipe between pages
+	// (macOS): the content then reports whether it took the scroll
+	// sideways, for the swipe goes on where it did not. Phase is where in
+	// a touchpad's scrolling gesture PointerScroll is, where the platform
+	// tells it.
 	DX, DY   float64
 	Precise  bool
 	Momentum bool
+	Swipe    bool
+	Phase    ScrollPhase
 	// Scale is PointerZoom's, and Rotation the radians clockwise two fingers
 	// turned since the last, on touch screens.
 	Scale, Rotation float64
@@ -604,8 +786,20 @@ type SurfaceEvent struct {
 	// Pointer Events' pointerType, and Pressure how hard a pen or a finger
 	// presses, from 0 to 1, where the device tells: 0 where it does not,
 	// as a mouse, which the content takes for Pointer Events' default.
-	Pointer  PointerKind
-	Pressure float64
+	// PressureKnown reports that Pressure is a real reading, including 0,
+	// so an in-contact zero is preserved instead of becoming 0.5.
+	Pointer       PointerKind
+	Pressure      float64
+	PressureKnown bool
+	// Time is the pointer sample's timestamp in milliseconds of the
+	// platform's monotonic clock, including fractional milliseconds,
+	// or 0 where unavailable. It is not a wall-clock timestamp.
+	Time float64
+	// TiltX and TiltY are pen angles in degrees, from -90 to 90,
+	// positive toward the right and bottom of the surface. Twist is
+	// clockwise rotation around the pen's axis, from 0 to 359 degrees.
+	// Each is 0 where the device or backend does not report it.
+	TiltX, TiltY, Twist int
 	// Width and Height are the size of a finger's contact with the
 	// touchscreen in DIPs, of TouchDown and TouchMove, where the device
 	// tells it: 0 where it does not.
@@ -621,8 +815,15 @@ type SurfaceEvent struct {
 	Code   KeyCode
 	Mods   Modifiers
 	Repeat bool
-	Text   string
-	Caret  int
+	// Handled, where a backend sets it on KeyPressed, is set to whether
+	// a handler of the content acted on the key (ui's OnKey), rather than
+	// a text input keeping it to type, whose text the input method brings
+	// after it. A typing key that an element taking text itself (ui's
+	// TextClient) takes is kept to type too: its text comes to the
+	// element, which may drop it.
+	Handled *bool
+	Text    string
+	Caret   int
 	// Replace makes TextInput replace, and TextComposition compose over,
 	// the runes From to To of the last TextInputState.Text, instead of the
 	// selection.
@@ -645,12 +846,40 @@ type SurfaceEvent struct {
 	// has no hover: a drag of one pans what scrolls under it, and no
 	// pointer stays over the content after it lifts.
 	Touch bool
+	// TouchTime is when the finger was where the event says, in seconds
+	// of the host's monotonic clock (iOS's and Android's event times), or 0
+	// where the host gives none.
+	TouchTime float64
+	// FrameTime is the target presentation timestamp of a SurfaceFrame in
+	// seconds of the host's monotonic clock (CADisplayLink.targetTimestamp
+	// on iOS, Choreographer frameTimeNanos on Android), or 0 where the host
+	// gives none.
+	FrameTime float64
 	// Paced marks a SurfaceFrame of frames following each other at the
 	// display's refreshes (PacedSurface): the content may draw it later,
 	// once the display can take it, which it tells by returning true from
 	// SurfaceEvent; the refreshes go on meanwhile.
 	Paced bool
 }
+
+// ScrollPhase is where a PointerScroll is in the gesture of the fingers
+// on a touchpad: ScrollNoPhase for a wheel, the momentum after the
+// fingers left, and where the platform does not tell.
+type ScrollPhase uint8
+
+const (
+	ScrollNoPhase ScrollPhase = iota
+	// ScrollBegan is the gesture's first event: the fingers touched the
+	// touchpad, or began to scroll.
+	ScrollBegan
+	// ScrollMoved is the fingers moving.
+	ScrollMoved
+	// ScrollEnded is the fingers lifting, the momentum to follow.
+	ScrollEnded
+	// ScrollCanceled ends a gesture that did not complete: the fingers
+	// lifted without scrolling, or the system took them.
+	ScrollCanceled
+)
 
 // PointerKind is the kind of device of a pointer event.
 type PointerKind uint8
@@ -824,6 +1053,44 @@ var scancodeKeys = map[uint16]Key{
 // (the X keycode less 8) or Windows's XT set 1 code without the extended
 // flag.
 func KeyForScancode(code uint16) Key { return scancodeKeys[code] }
+
+// KeyForCode returns the key at code's position on an ANSI US keyboard,
+// whatever the layout types, as KeyForScancode does.
+func KeyForCode(code KeyCode) Key {
+	switch {
+	case code >= CodeKeyA && code <= CodeKeyZ:
+		return KeyA + Key(code-CodeKeyA)
+	case code >= CodeDigit1 && code <= CodeDigit9:
+		return Key1 + Key(code-CodeDigit1)
+	}
+	switch code {
+	case CodeDigit0:
+		return Key0
+	case CodeMinus:
+		return KeyMinus
+	case CodeEqual:
+		return KeyEqual
+	case CodeBracketLeft:
+		return KeyBracketLeft
+	case CodeBracketRight:
+		return KeyBracketRight
+	case CodeBackslash:
+		return KeyBackslash
+	case CodeSemicolon:
+		return KeySemicolon
+	case CodeQuote:
+		return KeyQuote
+	case CodeBackquote:
+		return KeyBackquote
+	case CodeComma:
+		return KeyComma
+	case CodePeriod:
+		return KeyPeriod
+	case CodeSlash:
+		return KeySlash
+	}
+	return KeyUnknown
+}
 
 // KeyByPosition reports whether a key press whose layout key is key may
 // stand for its physical key: only when the layout types no US key, and a

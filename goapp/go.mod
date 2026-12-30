@@ -1,20 +1,18 @@
 module dingpan
 
-// go 1.27.3 是下限，不是"用 1.27.3 构建"：MyGo v0.10.0 的 go.mod 要求 ≥1.27.3（spike/README §5），
-// 主模块先对齐，将来接 MyGo 不必再动这一行。实际构建用本机装的 patch 版（C:\go127\go = go1.27.4）。
-// 代价要说清楚：任何机器上编译都必须有 Go ≥1.27.3（或 GOTOOLCHAIN=auto 让它自己去拉）。
+// MyGo v1.0.0-beta.19 要求 Go 1.27.3 或更高版本。
 go 1.27.3
 
 require (
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v1.0.0-beta.19
 	github.com/wailsapp/wails/v2 v2.12.0
-	golang.org/x/sys v0.48.0
 	golang.org/x/text v0.43.0
 )
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 // indirect
 	github.com/bep/debounce v1.2.1 // indirect
+	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
@@ -42,4 +40,5 @@ require (
 	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/image v0.46.0 // indirect
 	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )

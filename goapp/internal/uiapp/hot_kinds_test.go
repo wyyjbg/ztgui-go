@@ -20,6 +20,7 @@ import (
 	"dingpan/internal/api"
 	"dingpan/internal/present"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -57,9 +58,9 @@ func TestHotTabHasThreeSubButtons(t *testing.T) {
 	if !u.m.setTabByName(tabHot) {
 		t.Fatalf("切不到 %q", tabHot)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Children(func() { u.hotTab(c) })
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { u.hotTab() })
 	}, 1200, 320)
 	tt.Frame()
 
@@ -85,8 +86,13 @@ func TestHotTabHasThreeSubButtons(t *testing.T) {
 	if accConcept == 0 {
 		t.Errorf("概念档没画出选中按钮（强调色像素 0 个）")
 	}
-	u.m.hotKind = api.KindIndustry
+	if err := tt.Click("行业板块"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Frame()
+	if u.m.hotKind != api.KindIndustry || !tt.HasText("行业互斥") {
+		t.Fatal("点击行业后没有更新说明")
+	}
 	accIndustry := countNearIn(tt.Image(), ColAcc, 24, all)
 	if accIndustry == 0 {
 		t.Errorf("行业档没画出选中按钮（强调色像素 0 个）")
@@ -104,9 +110,9 @@ func TestHotKindNoteIsPainted(t *testing.T) {
 	u := &uiRuntime{m: newModel(nil, nil)}
 	u.m.setTabByName(tabHot)
 	u.m.hotKind = api.KindIndustry
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Children(func() { u.hotTab(c) })
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { u.hotTab() })
 	}, 1200, 320)
 	tt.Frame()
 	var joined strings.Builder
@@ -261,14 +267,23 @@ func TestDiagLineFlagsUnfinishedSweep(t *testing.T) {
 // 现场（三级口径那天的实测宇宙）：聚氨酯/跨境电商/燃料电池 三个名字同时是概念名与行业名；
 // 按 name 选会在两档之间选错行。
 func TestJumpToTrendUsesKindPrefixedKey(t *testing.T) {
-	m := newModel(nil, nil)
+	u := newRefreshRuntime()
+	m := u.m
 	m.setTabByName(tabHot)
 	m.hotKind = api.KindIndustry
+	m.hotGrid.SetAll([]present.Row{{"name": "聚氨酯", "kind": api.KindIndustry}})
 	m.trendGrid.SetAll([]present.Row{
 		{"key": api.TrendRowKey(api.KindConcept, "聚氨酯"), "kind": api.KindConcept, "name": "聚氨酯", "code": "880587"},
 		{"key": api.TrendRowKey(api.KindIndustry, "聚氨酯"), "kind": api.KindIndustry, "name": "聚氨酯", "code": "881035"},
 	})
-	m.jumpToTrend("聚氨酯")
+	tt := ui.NewTester(u.view, 1520, 920)
+	tt.Frame()
+	r, ok := tt.Find("聚氨酯")
+	if !ok {
+		t.Fatal("热度表没有显示行业名称")
+	}
+	tt.ClickCount(r.Center(), 2)
+	tt.Frame()
 	if m.tabsOn[m.tab] != tabTrend {
 		t.Fatalf("双击后没切到 %q（现在在 %q）", tabTrend, m.tabsOn[m.tab])
 	}

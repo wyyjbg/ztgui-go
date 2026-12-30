@@ -18,11 +18,12 @@ import (
 	"image"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // countNear 数「与 want 相差在 tol 以内」的像素（抗锯齿边缘算进去，阈值才稳）。
-func countNear(img *image.RGBA, want ui.Color, tol int) int {
+func countNear(img *image.RGBA, want s.Color, tol int) int {
 	n := 0
 	for y := 0; y < img.Rect.Dy(); y++ {
 		for x := 0; x < img.Rect.Dx(); x++ {
@@ -102,15 +103,15 @@ func fixtureBars(n int) map[string]any {
 
 // oneChartTester 只画一张图（不整屏），断言的颜色就不会被页签/表格那些无关元素污染。
 func oneChartTester(u *uiRuntime, minute bool, h int) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
+	return ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			if minute {
-				u.drawMinute(c)
+				u.drawMinute()
 			} else {
-				u.drawKline(c)
+				u.drawKline()
 			}
 		})
-	}, 520, h)
+	}, 520, float32(h))
 }
 
 func newChartRuntime() *uiRuntime {
@@ -210,7 +211,7 @@ func TestHeadlessCrosshairFollowsPointer(t *testing.T) {
 	u.m.minute = fixtureMinute(240, 1430)
 	tt := oneChartTester(u, true, 240)
 	before := tt.Image()
-	tt.Move(300, 120) // 落在分时绘图区里（绘图区 x∈[8,466]，价格区 y∈[20,175]）
+	tt.MoveTo(ui.Point{X: 300, Y: 120}) // 落在分时绘图区里（绘图区 x∈[8,466]，价格区 y∈[20,175]）
 	tt.Frame()
 	after := tt.Image()
 	if n := diffPixels(before, after); n < 200 {
@@ -219,7 +220,7 @@ func TestHeadlessCrosshairFollowsPointer(t *testing.T) {
 		t.Logf("悬停帧与静止帧相差 %d 个像素（十字光标 + 轴标签 + 读数框）", n)
 	}
 	// 指针移出绘图区：读数框和光标应当撤掉（不是把上一帧的读数留在屏上）。
-	tt.Move(10, 235)
+	tt.MoveTo(ui.Point{X: 10, Y: 235})
 	tt.Frame()
 	if n := diffPixels(tt.Image(), after); n < 200 {
 		t.Errorf("指针移出后只差 %d 个像素：读数框没撤掉", n)

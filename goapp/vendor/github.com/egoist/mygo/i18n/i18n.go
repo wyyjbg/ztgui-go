@@ -24,7 +24,7 @@
 // coverage, as ICU and Intl write them; Months, Weekdays and DayPeriods
 // give their names, FirstWeekday and HourCycle a region's week and clock,
 // and Autonym the name of a language in itself. The data is linked into
-// an app only when it formats something.
+// an app only when it formats something. FormatList joins strings in a locale's way.
 package i18n
 
 import (
@@ -179,11 +179,15 @@ func match(preferred, supported []string) string {
 	if len(want) == 0 {
 		return ""
 	}
-	_, i, conf := language.NewMatcher(tags).Match(want...)
-	if conf < language.High {
-		return ""
+	// Match each preferred tag in order so a higher-priority language (e.g. zh-Hans-SG)
+	// is not overridden by a closer region match on a lower-priority tag (e.g. zh-Hant-TW).
+	matcher := language.NewMatcher(tags)
+	for _, w := range want {
+		if _, i, conf := matcher.Match(w); conf >= language.High {
+			return kept[i]
+		}
 	}
-	return kept[i]
+	return ""
 }
 
 // Dir is the direction a language is written in.

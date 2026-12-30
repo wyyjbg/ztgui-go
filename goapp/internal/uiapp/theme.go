@@ -15,20 +15,21 @@ import (
 
 	"dingpan/internal/present"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // hex 把 "#rrggbb" 变成 ui.Color（MyGo 没有公开的 hex 解析口，自己写一个，别猜 API）。
-func hex(s string) ui.Color {
+func hex(s string) style.Color {
 	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "#"), "0x"))
 	if len(s) != 6 {
-		return ui.RGB(0xD8, 0xDE, 0xE9) // 认不出来就退回正文色，绝不返回透明
+		return style.RGB(0xD8, 0xDE, 0xE9) // 认不出来就退回正文色，绝不返回透明
 	}
 	v, err := strconv.ParseUint(s, 16, 32)
 	if err != nil {
-		return ui.RGB(0xD8, 0xDE, 0xE9)
+		return style.RGB(0xD8, 0xDE, 0xE9)
 	}
-	return ui.RGB(byte(v>>16), byte(v>>8), byte(v))
+	return style.RGB(byte(v>>16), byte(v>>8), byte(v))
 }
 
 // 页面主色（style.css:2-8）
@@ -69,22 +70,17 @@ var badgeColors = map[string]string{
 	"sealed": "#e0483f", "touch": "#e5a13c", "fall": "#c08a5a", "!": "#e5a13c",
 }
 
-// brand 是我们的深色主题，**进程内只造一次**（同一指针每帧交给 SetTheme）。
-// 为什么必须每次现造一次、又必须**每帧**都调 SetTheme：
-// MyGo 的 `Theme()` 返回的是「这一帧的主题」，每帧开头都被重置回跟随系统的外观
-// （context.go:132 `c.theme = c.rt.defaultTheme()`；context.go:344「the theme of the frame」）。
-// 只在第一帧染一次 = 从第二帧起又变回浅色 —— 真窗口截图就是这么骗过肉眼的（白底、字发暗）。
-// 指针保持稳定还有第二个好处：MyGo 用 `c.theme == c.window` 比身份，每帧换一个新指针等于每帧全表重染。
+// 窗口挂载后 SetTheme 一直生效，后续数据变更无需重设主题。
 var (
 	brand     ui.Theme
 	brandOnce sync.Once
 )
 
-// applyBrandTheme 把这一帧的主题染成旧界面的深色。**每帧调用**。
-// 拿当前主题改字段而不是新建 Theme：MyGo 的节奏/字号/滚动条这些默认值不该被我们抹掉。
-func applyBrandTheme(c *ui.Context) {
+// 每个窗口挂载一次，共用不可变的深色主题。
+func applyBrandTheme() {
+	c := ui.Current()
 	brandOnce.Do(func() {
-		t := *c.Theme()
+		t := *ui.Untrack(c.Theme)
 		t.Dark = true
 		t.Background = ColBG
 		t.Surface = ColBG2
@@ -109,8 +105,7 @@ func applyBrandTheme(c *ui.Context) {
 
 // colorOfClass 单元格 class → 文字色。认不出的 token 一律退回主题正文色（**不许猜色**：
 // 猜错就是「某些列莫名变色」这种查半天的病）。
-func colorOfClass(class string, c *ui.Context) ui.Color {
-	t := c.Theme()
+func colorOfClass(class string) style.Color {
 	switch {
 	case strings.Contains(class, "up"):
 		return ColUp
@@ -123,24 +118,24 @@ func colorOfClass(class string, c *ui.Context) ui.Color {
 	case strings.Contains(class, "fall"):
 		return hex("#c08a5a")
 	case strings.Contains(class, "dim"), strings.Contains(class, "muted"):
-		return t.TextMuted
+		return style.Palette.TextMuted
 	case strings.Contains(class, "warn"):
 		return ColWarn
 	}
-	return t.Text
+	return style.Palette.Text
 }
 
 // badgeOf 语义徽章底色（present 的 mark：sealed/touch/fall/S1…S6/"!"）。
 // MyGo 没有「徽章」这种 widget，承接方式是「带底色的盒子包住文本」——
 // 这就是架构评估里那条勉强项，代价按格计（只对 mark 非空的格生效，量级可控）。
-func badgeOf(mark string, c *ui.Context) ui.Color {
+func badgeOf(mark string) style.Color {
 	if v, ok := badgeColors[mark]; ok {
 		return hex(v)
 	}
 	if strings.HasPrefix(mark, "S") { // 相位档位（S5…S8 不在 CSS 里，给中性色）
 		return hex("#6b7280")
 	}
-	return ui.RGBA(0x8A, 0x90, 0x99, 0.18)
+	return style.RGBA(0x8A, 0x90, 0x99, 0.18)
 }
 
 // heatOf 「今日%」那种**动态色块**的底色（2026-12-01 用户要求：涨红跌绿、深浅随幅度）。
@@ -161,20 +156,20 @@ const (
 	heatMaxA    = 0.78
 )
 
-func heatOf(v any) ui.Color {
+func heatOf(v any) style.Color {
 	// **没数一律透明**（A=0）。这一格印出来是 "-"（DefFmt：nil/缺字段/空串都到 "-"），
 	// 所以取色也必须"没有"。两个 JS 遗留口径在这儿会骗人，都得挡掉：
 	//   - present.Coerce(nil) = 0（Number(null)===0）→ 会画成"持平"；
 	//   - present.Coerce("")  = 0（Number('')===0）  → 同上。
 	if v == nil {
-		return ui.Color{}
+		return style.Color{}
 	}
 	if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
-		return ui.Color{}
+		return style.Color{}
 	}
 	n, ok := present.Coerce(v) // 缺失哨兵（present 的 undef）在这儿给 ok=false → 也透明
 	if !ok {
-		return ui.Color{}
+		return style.Color{}
 	}
 	base := ColUp
 	switch {
@@ -182,14 +177,14 @@ func heatOf(v any) ui.Color {
 	case n < 0:
 		base = ColDown
 	default:
-		return ui.RGBA(0x8a, 0x90, 0x99, 0.12)
+		return style.RGBA(0x8a, 0x90, 0x99, 0.12)
 	}
 	m := math.Abs(n)
 	if m > heatFullPct {
 		m = heatFullPct
 	}
 	a := float32(heatMinA + (heatMaxA-heatMinA)*(m/heatFullPct))
-	return ui.RGBA(base.R, base.G, base.B, a)
+	return style.RGBA(base.R, base.G, base.B, a)
 }
 
 // monoFont 数字/代码列用等宽，避免每拍刷新时列宽跳动（与旧口 .mono 同一动机：

@@ -1089,6 +1089,9 @@ func (s *EngineSource) BlockMinute(name string, date int, kind string) map[strin
 	}
 	trendNetMu.Lock()
 	defer trendNetMu.Unlock()
+	if date == 0 {
+		date = sp.Target
+	}
 	res := buildBlockMinute(name, date, kind, sp)
 	if sp.Cache != nil {
 		sp.Cache.save()

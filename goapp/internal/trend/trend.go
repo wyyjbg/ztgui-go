@@ -920,7 +920,8 @@ func BlockMinute(o MinuteOpts) (map[string]any, bool) {
 		}
 		mp, err := o.Cli.MinuteAt(o.Market, code, date)
 		if err != nil {
-			mp = nil
+			// 连接失败不能证明当天休市，避免把旧交易日写入今天的缓存。
+			return nil, false
 		}
 		pts = make([]MinutePoint, 0, len(mp))
 		for _, p := range mp {

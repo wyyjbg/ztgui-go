@@ -111,15 +111,13 @@ const (
 )
 
 // Op is one drawing operation. Which fields matter depends on Kind.
+// Op holds no pointers (TestOpPointers): images live in Scene.Images,
+// indexed 1-based by ImageIdx.
 type Op struct {
 	Kind Kind
-	Rect Rect
-	// Transform maps this operation's geometry to frame pixels. Clips
-	// retain the transform with which they were pushed.
-	Transform Affine
-	// Radii are the corner radii: top-left, top-right, bottom-right and
-	// bottom-left.
-	Radii [4]float32
+	// Paint, unless PaintSolid, fills with Color and Color2 as Gradient
+	// says.
+	Paint Paint
 	// Continuous curves the rounded corners of Rect, and of Cast, the way
 	// Apple draws them (Core Animation's continuous corner curve, SwiftUI's
 	// rounded rectangles): the curve starts further from the corner and
@@ -127,32 +125,43 @@ type Op struct {
 	// round in both directions, as a circle's, stay circular. Only the
 	// renderers of macOS draw them, the CPU's and Metal's.
 	Continuous bool
+	// Dashed dashes the border of an OpFill.
+	Dashed bool
 
+	Rect  Rect
 	Color Color
-	// Paint, unless PaintSolid, fills with Color and Color2 as Gradient
-	// says.
-	Paint  Paint
-	Color2 Color
-	// Wide, unless 0, is 1 + the index in Scene.Wide of the op's colors
-	// outside the sRGB gamut, which the renderers drawing a wide gamut
-	// draw in place of Color, Color2 and BorderColor; those hold the
-	// nearest sRGB colors, which every other renderer draws. It fits in
-	// the room the fields around it leave.
-	Wide     uint16
-	Gradient [4]float32
-
-	// Border holds the widths of the border on the top, right, bottom and
-	// left; Dashed dashes it.
-	Border      [4]float32
+	// Opacity multiplies the op's colors; 0 means 1.
+	Opacity    float32
+	Start, End int32
+	// ImageIdx, unless 0, is 1 + the index in Scene.Images of the image
+	// drawn by an OpImage or masking an OpPushClip (Scene.ImageOf).
+	ImageIdx int32
+	// Radii are the corner radii: top-left, top-right, bottom-right and
+	// bottom-left.
+	Radii       [4]float32
 	BorderColor Color
-	Dashed      bool
 	// BorderPaint paints an OpFill's border with Paint, its gradient of
 	// stops (Paint.HasStops), times BorderColor (opaque white for the
 	// gradient as it is), and its inside with plain Color.
 	BorderPaint bool
-
 	// Inset makes an OpShadow an inner shadow.
-	Inset bool
+	Inset     bool
+	Grayscale bool
+	// Pixelated samples an OpImage's nearest pixel, as pixel art draws,
+	// where it would interpolate between pixels.
+	Pixelated bool
+
+	// Transform maps this operation's geometry to frame pixels. Clips
+	// retain the transform with which they were pushed.
+	Transform Affine
+	// Border holds the widths of the border on the top, right, bottom and
+	// left; Dashed dashes it.
+	Border [4]float32
+	// Stops are a gradient's colors with stops (PaintLinearStops and the
+	// others), Scene.Stops[Stops[0]:Stops[1]].
+	Stops    [2]int32
+	Color2   Color
+	Gradient [4]float32
 	// Blur is an OpShadow's blur, and an OpImage's: the standard deviation
 	// of a Gaussian blur of the image's Src, in its pixels, before it is
 	// drawn, transparent beyond Src, as CSS's filter: blur() is. Large
@@ -162,20 +171,12 @@ type Op struct {
 	// Cast is the box casting an OpShadow, with CastRadii.
 	Cast      Rect
 	CastRadii [4]float32
-
-	Start, End int32
-	// Stops are a gradient's colors with stops (PaintLinearStops and the
-	// others), Scene.Stops[Stops[0]:Stops[1]].
-	Stops [2]int32
-
-	Image     *Image
 	Src       Rect
-	Grayscale bool
-	// Pixelated samples an OpImage's nearest pixel, as pixel art draws,
-	// where it would interpolate between pixels.
-	Pixelated bool
-	// Opacity multiplies the op's colors; 0 means 1.
-	Opacity float32
+	// Wide, unless 0, is 1 + the index in Scene.Wide of the op's colors
+	// outside the sRGB gamut, which the renderers drawing a wide gamut
+	// draw in place of Color, Color2 and BorderColor; those hold the
+	// nearest sRGB colors, which every other renderer draws.
+	Wide uint16
 }
 
 // Paint is what fills an OpFill besides plain Color, or the masks of an
@@ -252,14 +253,15 @@ func InnerRadii(r Rect, radii, w [4]float32) (Rect, [4]float32) {
 
 // Glyph is a glyph mask or color glyph copied from an atlas into a frame.
 type Glyph struct {
-	// Transform is applied before its Op's transform, for inline text.
-	Transform Affine
 	// X, Y, W and H place the glyph's bitmap, in device pixels.
 	X, Y, W, H float32
 	// U, V, UW and VH are the bitmap's rectangle in its atlas.
 	U, V, UW, VH uint16
 	// Color tints mask glyphs; color glyphs take its alpha only.
 	Color Color
+	// TransformIdx, unless 0, is 1 + the index in Scene.GlyphTransforms of
+	// the transform applied before its Op's transform, for inline text.
+	TransformIdx int32
 	// Wide, unless 0, is 1 + the index in Scene.Wide of the glyph's
 	// color outside the sRGB gamut, as Op.Wide.
 	Wide uint16
@@ -274,6 +276,11 @@ type Glyph struct {
 	// take half more contrast whatever their color (see TextCoverage), as
 	// Direct2D gives them.
 	Thin bool
+	// Shape glyphs are masks of shapes, such as filled or stroked paths
+	// and SVG icons: their coverage is geometric, the same on every
+	// platform, and takes no text correction (TextParams), as Direct2D
+	// fills geometry.
+	Shape bool
 }
 
 // TextParams corrects the coverage of mask and subpixel glyphs for the
@@ -287,6 +294,15 @@ type TextParams struct {
 	// that of subpixel glyphs, the more the darker their color: DirectWrite's
 	// grayscale enhanced contrast and enhanced contrast.
 	Contrast, SubpixelContrast float32
+}
+
+// Of returns the parameters that correct g's coverage: t, or none for a
+// shape (Glyph.Shape).
+func (t TextParams) Of(g *Glyph) TextParams {
+	if g.Shape {
+		return TextParams{}
+	}
+	return t
 }
 
 // GammaRatios returns Direct2D's alpha correction ratios for text blended
@@ -353,8 +369,14 @@ type Scene struct {
 	// or transparent: what the window shows where no frame of its size
 	// shows yet, as while it grows. It draws nothing in the frame.
 	Background Color
-	Ops        []Op
-	Glyphs     []Glyph
+	Ops    []Op
+	Glyphs []Glyph
+	// GlyphTransforms holds the rare per-glyph transforms (Glyph.TransformIdx,
+	// 1-based), keeping Glyph compact.
+	GlyphTransforms []Affine
+	// Images holds the images referenced by OpImage and masked OpPushClip
+	// operations (Op.ImageIdx, 1-based), keeping Op pointer-free.
+	Images []*Image
 	// Stops holds the stops of gradients (Op.Stops).
 	Stops []Stop
 	// Effects holds the effects of OpEffect operations.
@@ -375,13 +397,68 @@ type Scene struct {
 	MaskAtlas, ColorAtlas *Atlas
 	// Canvases are the canvases (NewCanvas) drawn anew for this frame,
 	// which renderers draw before it, whether it shows them or not, while
-	// the atlases their glyphs point at hold them.
+	// the atlases their glyphs point at hold them: a renderer that draws
+	// one later, as one that has not its texture, needs its scene to keep
+	// them (Own).
 	Canvases []*Image
 	// Drawn, unless zero, is the part of a canvas's frame its content
 	// takes, from the top left corner, as an effect's layer made larger
 	// than its content: backdrops end at its edge (BackdropOf), as at the
 	// edge of a canvas of its size, and nothing is drawn beyond it.
 	Drawn image.Point
+	// Frame, unless zero, tells this scene's content from every other
+	// scene's. KeptFrom, unless zero, is the Frame of the scene painted
+	// before it, Kept the runs of its ops copied from that scene's
+	// unchanged, but for where in this scene's lists their glyphs,
+	// stops, effects and wide colors are: what a painter that keeps its
+	// scenes knows, which a Differ compared with that scene trusts rather
+	// than compare the ops again (Differ.Diff).
+	Frame, KeptFrom uint64
+	Kept            []KeptRun
+	keptSpare       []KeptRun // KeepSame's
+}
+
+// KeptRun is a run of the ops of a scene copied from the one painted
+// before it (Scene.Kept): ops At to At+N of the scene, From to From+N of
+// the other.
+type KeptRun struct{ At, From, N int32 }
+
+var lastFrame atomic.Uint64
+
+// NewFrame returns a Frame no scene had (Scene.Frame).
+func NewFrame() uint64 { return lastFrame.Add(1) }
+
+// Keep notes that ops at to at+n of s are ops from to from+n of the scene
+// painted before it, unchanged (Scene.Kept), joining the run before when
+// it continues it.
+func (s *Scene) Keep(at, from, n int32) {
+	if n <= 0 {
+		return
+	}
+	if k := len(s.Kept); k > 0 {
+		r := &s.Kept[k-1]
+		if r.At+r.N == at && r.From+r.N == from {
+			r.N += n
+			return
+		}
+	}
+	s.Kept = append(s.Kept, KeptRun{at, from, n})
+}
+
+// Unkeep forgets the runs of ops from at on (Scene.Kept), as their ops
+// change after they were copied.
+func (s *Scene) Unkeep(at int32) {
+	for len(s.Kept) > 0 {
+		r := &s.Kept[len(s.Kept)-1]
+		if r.At >= at {
+			s.Kept = s.Kept[:len(s.Kept)-1]
+			continue
+		}
+		if r.At+r.N > at {
+			r.N = at - r.At
+		}
+		return
+	}
 }
 
 // BackdropOf is BackdropOf in s, a frame of w×h pixels, ending at the edge
@@ -412,12 +489,69 @@ func (s *Scene) EachCanvas(fn func(*Image)) {
 	s.eachShown(visit)
 }
 
+// AddImage appends img to s.Images and returns its 1-based Op.ImageIdx,
+// or 0 for nil, deduplicating consecutive references to the same image.
+func (s *Scene) AddImage(img *Image) int32 {
+	if img == nil {
+		return 0
+	}
+	if n := len(s.Images); n > 0 && s.Images[n-1] == img {
+		return int32(n)
+	}
+	s.Images = append(s.Images, img)
+	return int32(len(s.Images))
+}
+
+// ImageOf returns the image referenced by op in s, or nil.
+func (s *Scene) ImageOf(op *Op) *Image {
+	if op.ImageIdx <= 0 || int(op.ImageIdx) > len(s.Images) {
+		return nil
+	}
+	return s.Images[op.ImageIdx-1]
+}
+
+// SetOpImage sets op's image in s, updating op.ImageIdx.
+func (s *Scene) SetOpImage(op *Op, img *Image) {
+	op.ImageIdx = s.AddImage(img)
+}
+
+// AddGlyphTransform appends m to s.GlyphTransforms and returns its 1-based
+// Glyph.TransformIdx, or 0 when m is identity, deduplicating consecutive
+// identical transforms.
+func (s *Scene) AddGlyphTransform(m Affine) int32 {
+	if !m.Set {
+		return 0
+	}
+	if n := len(s.GlyphTransforms); n > 0 && s.GlyphTransforms[n-1] == m {
+		return int32(n)
+	}
+	s.GlyphTransforms = append(s.GlyphTransforms, m)
+	return int32(len(s.GlyphTransforms))
+}
+
+// GlyphTransform returns the transform of glyph g in s, or identity.
+func (s *Scene) GlyphTransform(g *Glyph) Affine {
+	if g.TransformIdx <= 0 || int(g.TransformIdx) > len(s.GlyphTransforms) {
+		return Affine{}
+	}
+	return s.GlyphTransforms[g.TransformIdx-1]
+}
+
+// SetGlyphTransform sets g's transform in s, updating g.TransformIdx.
+func (s *Scene) SetGlyphTransform(g *Glyph, m Affine) {
+	g.TransformIdx = s.AddGlyphTransform(m)
+}
+
 // eachShown calls fn with the canvases the scene's images show, and its
 // shaders read.
 func (s *Scene) eachShown(fn func(*Image)) {
-	for i := range s.Ops {
-		if op := &s.Ops[i]; op.Kind == OpImage && op.Image != nil && op.Image.Scene != nil {
-			fn(op.Image)
+	if len(s.Images) > 0 {
+		for i := range s.Ops {
+			if op := &s.Ops[i]; op.Kind == OpImage && op.ImageIdx > 0 {
+				if img := s.ImageOf(op); img != nil && img.Scene != nil {
+					fn(img)
+				}
+			}
 		}
 	}
 	for i := range s.Effects {
@@ -433,11 +567,13 @@ func (s *Scene) eachShown(fn func(*Image)) {
 func (s *Scene) Reset(width, height int, color Color) {
 	s.Width, s.Height, s.Clear = width, height, color
 	s.Drawn = image.Point{}
-	// Ops and effects can keep images and effect resources alive beyond
-	// the end of the shorter list the next frame paints.
-	clear(s.Ops)
+	// Op and Glyph hold no pointers (TestOpPointers), so only the sparse
+	// image, effect and canvas tables need clearing to let go of resources.
 	s.Ops = s.Ops[:0]
 	s.Glyphs = s.Glyphs[:0]
+	s.GlyphTransforms = s.GlyphTransforms[:0]
+	clear(s.Images)
+	s.Images = s.Images[:0]
 	s.Stops = s.Stops[:0]
 	clear(s.Effects)
 	s.Effects = s.Effects[:0]
@@ -445,6 +581,8 @@ func (s *Scene) Reset(width, height int, color Color) {
 	s.Words = s.Words[:0]
 	clear(s.Canvases)
 	s.Canvases = s.Canvases[:0]
+	s.Frame, s.KeptFrom = 0, 0
+	s.Kept = s.Kept[:0]
 }
 
 var lastImageID atomic.Uint64
@@ -585,33 +723,58 @@ func (m *Image) Resize(w, h int) {
 // FitRadii scales corner radii down so that adjacent ones fit along each
 // side of r, as CSS does; renderers apply it before drawing.
 func FitRadii(r Rect, radii [4]float32) [4]float32 {
+	if radii == [4]float32{} {
+		return [4]float32{}
+	}
+	return fitRadiiGeneral(r, radii)
+}
+
+//go:noinline
+func fitRadiiGeneral(r Rect, radii [4]float32) [4]float32 {
+	r0, r1, r2, r3 := radii[0], radii[1], radii[2], radii[3]
+	if r0 == r1 && r0 == r2 && r0 == r3 && r0 >= 0 && r0+r0 <= r.W && r0+r0 <= r.H {
+		return [4]float32{r0, r0, r0, r0}
+	}
 	f := float32(1)
-	if s := radii[0] + radii[1]; s > r.W && s > 0 {
+	if s := r0 + r1; s > r.W && s > 0 {
 		f = min(f, r.W/s)
 	}
-	if s := radii[3] + radii[2]; s > r.W && s > 0 {
+	if s := r3 + r2; s > r.W && s > 0 {
 		f = min(f, r.W/s)
 	}
-	if s := radii[0] + radii[3]; s > r.H && s > 0 {
+	if s := r0 + r3; s > r.H && s > 0 {
 		f = min(f, r.H/s)
 	}
-	if s := radii[1] + radii[2]; s > r.H && s > 0 {
+	if s := r1 + r2; s > r.H && s > 0 {
 		f = min(f, r.H/s)
 	}
-	for i := range radii {
-		radii[i] = max(radii[i]*f, 0)
+	if f == 1 && r0 >= 0 && r1 >= 0 && r2 >= 0 && r3 >= 0 {
+		return [4]float32{r0, r1, r2, r3}
 	}
-	return radii
+	return [4]float32{max(r0*f, 0), max(r1*f, 0), max(r2*f, 0), max(r3*f, 0)}
 }
 
 // Corners returns radii as renderers take them: fitted to r (FitRadii),
 // and negative for continuous corners.
 func Corners(r Rect, radii [4]float32, continuous bool) [4]float32 {
-	radii = FitRadii(r, radii)
-	if continuous {
-		for i := range radii {
-			radii[i] = -radii[i]
+	if radii == [4]float32{} {
+		return [4]float32{}
+	}
+	return cornersGeneral(r, radii, continuous)
+}
+
+//go:noinline
+func cornersGeneral(r Rect, radii [4]float32, continuous bool) [4]float32 {
+	r0, r1, r2, r3 := radii[0], radii[1], radii[2], radii[3]
+	if r0 == r1 && r0 == r2 && r0 == r3 && r0 >= 0 && r0+r0 <= r.W && r0+r0 <= r.H {
+		if continuous {
+			r0 = -r0
 		}
+		return [4]float32{r0, r0, r0, r0}
+	}
+	radii = fitRadiiGeneral(r, radii)
+	if continuous {
+		radii[0], radii[1], radii[2], radii[3] = -radii[0], -radii[1], -radii[2], -radii[3]
 	}
 	return radii
 }

@@ -9,20 +9,21 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"dingpan/internal/api"
 	"dingpan/internal/present"
 )
 
-func (u *uiRuntime) tabBody(c *ui.Context) {
+func (u *uiRuntime) tabBody() {
+
 	switch u.m.tabsOn[u.m.tab] {
 	case tabRow:
 		// 表上方那行「N 只 + 三色图例」不是装饰：整行**不着色**（2026-12-01 连勾选框与代码一起删了，
@@ -31,9 +32,9 @@ func (u *uiRuntime) tabBody(c *ui.Context) {
 		// 还必须 **MinWidth(0)**：Table 的 min-content 宽度是「17 列加起来的 1758 DIP」（第一帧还没标记横向滚动），
 		// 这层 Column 夹在中间就会把这个最小宽度往上汇报，右侧 520 DIP 的侧栏直接被推出屏幕
 		// （实测截图里表格顶到窗口右边、两张图消失；layout.go:471 autoMinWidth 只有显式 minW 才会短路）。
-		ui.Column(c).Grow(1).MinWidth(0).Gap(0).AlignItems(ui.Stretch).Children(func() {
-			u.rowLegend(c)
-			u.drawTable(c, tableOpts{
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(0), style.Align(style.Stretch)).Children(func() {
+			section(&u.m.listOf("row").rows, u.rowLegend)
+			u.drawTable(tableOpts{
 				table:    "row",
 				sortable: true,
 				empty:    "没有行：扫描没启动 / 今天没有涨停 / 搜索没命中（先看状态条那十段）",
@@ -44,26 +45,26 @@ func (u *uiRuntime) tabBody(c *ui.Context) {
 		if atomic.LoadInt32(&u.cycleBusy) != 0 {
 			// 空态句子分两种：**没开始取** 与 **正在取**。后者不写清楚，现场就是「切了页半天没动静，
 			// 是坏了还是在算？」——冷缓存（第一次启动、或换了站点）一次周期取数实测过 10 秒以上。
-			empty = "周期快照正在算（冷缓存要 269 个概念各发一次日K，约 10 秒；有缓存基本 0 请求）——算完这一页自己就出来，不用反复切页"
+			empty = "正在加载板块日 K 和涨停池，首次全市场扫描可能需要几分钟，完成后自动显示"
 		}
-		ui.Column(c).Grow(1).MinWidth(0).Gap(0).AlignItems(ui.Stretch).Children(func() {
-			u.phaseLegend(c)
-			u.drawTable(c, tableOpts{table: "phase", sortable: true, empty: empty})
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(0), style.Align(style.Stretch)).Children(func() {
+			section(&u.m.changed.cycle, u.phaseLegend)
+			u.drawTable(tableOpts{table: "phase", sortable: true, empty: empty})
 		})
 	case tabHot:
-		u.hotTab(c)
+		u.hotTab()
 	case tabTrend:
-		u.trendTab(c)
+		u.trendTab()
 	case tabEvents:
-		u.drawTable(c, tableOpts{table: "event", sortable: false, empty: "还没有事件（封板/开板告警会实时进这里）"})
+		u.drawTable(tableOpts{table: "event", sortable: false, empty: "还没有事件（封板/开板告警会实时进这里）"})
 	case tabLog:
-		u.logView(c)
+		u.logView()
 	case tabPromo:
-		u.promoView(c)
+		u.promoView()
 	case tabIdent:
-		u.identView(c)
+		section(&u.m.changed.cycle, u.identView)
 	case tabTemp:
-		u.tempView(c)
+		section(&u.m.changed.cycle, u.tempView)
 	}
 }
 
@@ -71,36 +72,39 @@ func (u *uiRuntime) tabBody(c *ui.Context) {
 // 旧口是「一次取两档、切档只重渲染」（app.js:1084-1091）；这里改成按需取单档（少一半请求），
 // 代价是切档后最多等一拍（hotKind 变了会立刻重取，见 shell.go）。
 // 列头**不可排序**（sortable:false，与 Python/旧口一致）。
-func (u *uiRuntime) hotTab(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Grow(1).Gap(6).AlignItems(ui.Stretch).Children(func() {
-		ui.Row(c).Gap(8).Padding(2, 2).Children(func() {
+func (u *uiRuntime) hotTab() {
+	ui.Column().Style(style.Grow(1), style.Gap(6), style.Align(style.Stretch)).Children(func() {
+		ui.Row().Style(style.Gap(8), style.Padding(2, 2)).Children(func() {
+			kind := ui.NewSignal(u.m.hotKind)
 			for _, one := range []struct{ key, label string }{
 				{api.KindConcept, "概念板块"}, {api.KindStyle, "风格板块"}, {api.KindIndustry, "行业板块"},
 			} {
-				one := one
-				if u.m.hotKind == one.key {
-					ui.PrimaryButton(c, one.label)
-					continue
-				}
-				if ui.Button(c, one.label).Clicked() {
-					u.m.hotKind = one.key // 取数泵下一拍会因为档位变了立刻重取
-				}
+				ui.Button(one.label).Selected(func() bool { return kind.Get() == one.key }).OnClick(func() {
+					if u.m.hotKind == one.key {
+						return
+					}
+					u.m.hotKind = one.key
+					kind.Set(one.key)
+					u.m.hotGrid.SetAll(u.m.hotByKind[one.key])
+					u.m.syncList("hot")
+					u.m.hotKindFetched = ""
+					u.m.changed.hot.Notify()
+					u.m.changed.footer.Notify()
+					u.requestRefresh()
+				})
 			}
-			ui.Text(c, fmt.Sprintf("取数 %s", mTime(u.m.hotAt))).TextColor(t.TextMuted).FontSize(11)
+			ui.Text(func() string { u.m.changed.hot.Get(); return "取数 " + mTime(u.m.hotAt) }).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 		})
-		// 口径小字：三档放一张表里最容易犯的错是拿行业的只数去和概念的只数比。
-		// 行业是**一对一**（每股只挂一个行业），概念/风格是**多对多**。
-		if note := present.HotKindNote(u.m.hotKind); note != "" {
-			ui.Text(c, note).TextColor(ColNote).FontSize(12)
-		}
-		// onDouble：与旧口 app.js:1069 一样，双击热度榜某行 → 跳到「板块走势」并选中它。
-		// 2026-12-02 起三档都能跳：走势页的名单就是这三档各前 25，行业/风格行也取得到日K。
-		u.drawTable(c, tableOpts{
+		section(&u.m.changed.hot, func() {
+			if note := present.HotKindNote(u.m.hotKind); note != "" {
+				ui.Text(note).Style(style.TextColor(ColNote), style.FontSize(12))
+			}
+		})
+		u.drawTable(tableOpts{
 			table:    "hot",
 			sortable: false,
 			onDouble: u.m.jumpToTrend,
-			empty:    fmt.Sprintf("热度榜还没取到（%s档，本页 20 秒刷一次）", present.KindLabel(u.m.hotKind)),
+			empty:    "热度榜还没取到（本页 20 秒刷一次）",
 		})
 	})
 }
@@ -109,28 +113,52 @@ func (u *uiRuntime) hotTab(c *ui.Context) {
 // 2026-12-02：页签从「概念100日走势」改名，行集合从只有概念扩成
 // 概念/风格/行业三档各前 25 合并，默认按今日% 降序（= 按涨幅排）。
 // 控件与默认值照旧口（index.html:91-105）；「叠加对比」暂未接（只影响绘制，不影响口径）。
-func (u *uiRuntime) trendTab(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Grow(1).Gap(6).AlignItems(ui.Stretch).Children(func() {
-		ui.Row(c).Gap(8).Padding(2, 2).Children(func() {
-			ui.Text(c, "回看").TextColor(t.TextMuted).FontSize(12)
-			ui.Select(c, &u.m.trendDaysLabel, []string{"60", "100", "180", "250"})
-			if d := trendDaysOf(u.m.trendDaysLabel); d != u.m.trendDays {
-				u.m.trendDays, u.m.trendForce = d, true
+func (u *uiRuntime) trendTab() {
+	ui.Column().Style(style.Grow(1), style.Gap(6), style.Align(style.Stretch)).Children(func() {
+		ui.Row().Style(style.Gap(8), style.Padding(2, 2)).Children(func() {
+			ui.Text("回看").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+
+			days, src, online := ui.NewSignal(u.m.trendDaysLabel), ui.NewSignal(u.m.trendSrc), ui.NewSignal(u.m.trendOnline)
+			apply := func() {
+				u.m.trendDaysLabel = days.Peek()
+				u.m.trendDays = trendDaysOf(u.m.trendDaysLabel)
+				u.m.trendSrc, u.m.trendOnline = src.Peek(), online.Peek()
+				u.updateTrendQuery(false)
 			}
-			ui.Text(c, "数据源").TextColor(t.TextMuted).FontSize(12)
-			ui.Select(c, &u.m.trendSrc, []string{"auto", "tdx7709", "em"})
-			ui.Checkbox(c, &u.m.trendOnline, "联网")
-			if ui.Button(c, "重新取数").Clicked() {
-				u.m.trendForce = true
-			}
-			ui.Text(c, fmt.Sprintf("取数 %s", mTime(u.m.trendAt))).TextColor(t.TextMuted).FontSize(11)
+			ui.Select(days, []string{"60", "100", "180", "250"}).OnChange(apply)
+			ui.Text("数据源").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+			ui.Select(src, []string{"auto", "tdx7709", "em"}).OnChange(apply)
+			ui.Checkbox(online, "联网").OnChange(apply)
+			ui.Button("重新取数").OnClick(func() { u.updateTrendQuery(true) })
+			ui.Text(func() string { u.m.changed.trend.Get(); return "取数 " + mTime(u.m.trendAt) }).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 		})
-		if u.m.trendNote != "" {
-			ui.Text(c, u.m.trendNote).TextColor(ColNote).FontSize(12)
-		}
-		u.drawTable(c, tableOpts{table: "trend", sortable: false, empty: "板块走势还没取到（60 秒闸门 + 热度榜指纹没变就不重取，点「重新取数」可强推）"})
+		section(&u.m.changed.trend, func() {
+			if u.m.trendNote != "" {
+				ui.Text(u.m.trendNote).Style(style.TextColor(ColNote), style.FontSize(12))
+			}
+		})
+		u.drawTable(tableOpts{table: "trend", sortable: false, empty: "板块走势还没取到（60 秒闸门 + 热度榜指纹没变就不重取，点「重新取数」可强推）"})
 	})
+}
+
+func (u *uiRuntime) updateTrendQuery(force bool) {
+	m := u.m
+	query := m.trendQuery()
+	if !force && query == m.trendParams {
+		return
+	}
+	if query != m.trendParams {
+		m.trendParams = query
+		m.trendGrid.SetAll(nil)
+		m.syncChartTarget()
+		m.trendNote = ""
+		m.trendAt = time.Time{}
+		m.syncList("trend")
+		m.changed.trend.Notify()
+	}
+	m.trendSeq++
+	m.trendForce = true
+	u.requestRefresh()
 }
 
 // logStickGap 「贴在底部」的容差（DIP）：离底不超过一行也算贴底，继续跟随。
@@ -154,103 +182,97 @@ func logShouldFollow(scrollTop, contentHeight, viewportHeight, gap float64) bool
 	return logAtEnd(scrollTop, contentHeight-viewportHeight, gap)
 }
 
-// logView 日志页：尾部若干行、等级着色。上限比旧口小（每帧重建 widget，
-// 旧口是每帧重写 1500 行 <pre>），满屏滚动够用即可。
-//
-// 「自动跟随到底部」的语义照旧口那条口径做（旧口 app.js:795 是无条件 `box.scrollTop =
-// box.scrollHeight`；但无条件会把用户往上翻的记录每一帧拽回底部——旧口那条路本身就是「每秒重挂
-// 整个 <pre>」才没人察觉）。这里的口径 = **贴底才跟随**：新日志进来时用户在底部就跟着到底，
-// 用户已经往上翻就一个字都不动。这与 MyGo 文档给日志页的写法同构
-// （vendor ui/scroll.go:61-65、api_gen.go:8539-8543：`if app.log.Y >= app.log.MaxY { app.log.Y = math.MaxFloat32 }`）。
-func (u *uiRuntime) logView(c *ui.Context) {
-	t := c.Theme()
-	const show = 400
-	list := u.m.logs
-	if len(list) > show {
-		list = list[len(list)-show:]
+// 按固定行高虚拟化，保留全部历史的滚动范围，仅为可见窗口创建控件。
+func (u *uiRuntime) logView() {
+	m := u.m
+	items := func() []int {
+		m.changed.logs.Get()
+		ids := make([]int, len(m.logs))
+		for i := range ids {
+			ids[i] = m.logOffset + i
+		}
+		return ids
 	}
-	// 读的是**上一帧**的 Y/MaxY（这一帧的内容还没布局，MaxY 还没被写新）：
-	// 于是判据问的正是「新日志进来之前，用户是不是贴在底部」。
-	// 贴底 → 把偏移推到 math.MaxFloat32，容器自己夹到末尾（vendor ui/scroll.go:11-12
-	// 明写「math.MaxFloat32 就是末尾」，夹的动作在 vendor ui/layout.go:142-152）。
-	// 没贴底 → 一个字都不动：他不看最新几行，就别每帧把他拽回去。
-	st := &u.m.logScroll
-	if logAtEnd(float64(st.Y), float64(st.MaxY), logStickGap) {
-		st.Y = math.MaxFloat32
-	}
-	ui.Scroll(c).Grow(1).TrackScroll(st).Children(func() {
-		ui.Column(c).Gap(2).Padding(6, 4).Children(func() {
-			for _, l := range list {
-				col := t.Text
-				switch l.Level {
-				case "err", "error", "warn", "warning":
-					col = ColWarn
-				}
-				ui.Text(c, fmt.Sprintf("%s [%s] %s", l.TS, l.Level, l.Text)).
-					TextColor(col).FontSize(12).Font(monoFont)
-			}
-		})
+	list := ui.List(items, func(id int) int { return id }, func(id int, _ ui.ListRow) {
+		i := id - m.logOffset
+		if i < 0 || i >= len(m.logs) {
+			return
+		}
+		l := m.logs[i]
+		col := style.Palette.Text
+		switch l.Level {
+		case "err", "error", "warn", "warning":
+			col = ColWarn
+		}
+		ui.Textf("%s [%s] %s", l.TS, l.Level, l.Text).Style(style.SingleLine(true), style.TextColor(col), style.FontSize(12), style.Font(monoFont))
+	}).RowHeight(18).FollowEnd().Style(style.Grow(1))
+	list.TrackScroll(m.logScroll)
+	m.logList = list
+	ui.OnCleanup(func() {
+		if m.logList == list {
+			m.logList = nil
+		}
 	})
 }
 
-// promoView 晋级率页：present 的三句 + 两个复选（与旧口 index.html:69-70 一致）+ 曲线本体。
-//
-// 曲线的画法与口径全在 promo_paint.go（照 charts.js:1017-1127 = zt_gui.py:1891 draw_curve）；
-// 这里只搭页面骨架：两个勾选写回 Model，画布每帧按 Model 重画 —— 与旧口一样
-// 「勾选只重画、不重取」（app.js:1397-1398）。
-func (u *uiRuntime) promoView(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Grow(1).Gap(8).Padding(8).AlignItems(ui.Stretch).Children(func() {
-		ui.Row(c).Gap(12).Children(func() {
-			ui.Checkbox(c, &u.m.promoShowSmall, "显示小样本档位(昨日<3只)")
-			ui.Checkbox(c, &u.m.promoRightAxis, "右轴：当日涨停家数")
-			// 旧口页头右边那句口径（index.html:71）
-			ui.Text(c, "口径：某分钟仍封在涨停上的昨日 n 板只数 ÷ 昨日 n 板只数（分母固定）").
-				TextColor(t.TextMuted).FontSize(11)
+func (u *uiRuntime) promoView() {
+	ui.Column().Style(style.Grow(1), style.Gap(8), style.Padding(8), style.Align(style.Stretch)).Children(func() {
+		ui.Row().Style(style.Gap(12)).Children(func() {
+
+			small, right := ui.NewSignal(u.m.promoShowSmall), ui.NewSignal(u.m.promoRightAxis)
+			ui.Checkbox(small, "显示小样本档位(昨日<3只)").OnChange(func() { u.m.promoShowSmall = small.Peek(); u.m.changed.promo.Notify() })
+			ui.Checkbox(right, "右轴：当日涨停家数").OnChange(func() { u.m.promoRightAxis = right.Peek(); u.m.changed.promo.Notify() })
+			ui.Text("口径：某分钟仍封在涨停上的昨日 n 板只数 ÷ 昨日 n 板只数（分母固定）").
+				Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 		})
-		if u.m.promoTx == nil {
-			ui.Text(c, "晋级率还没取到（每 2 秒一轮，看状态条有没有错误段）").TextColor(t.TextMuted)
-		} else {
-			ui.Text(c, fmtSprint(u.m.promoTx["summary"])).TextColor(ColPromo).FontSize(13)
-			if n := fmtSprint(u.m.promoTx["note"]); n != "" {
-				ui.Text(c, n).TextColor(ColNote).FontSize(12)
+
+		section(&u.m.changed.promo, func() {
+			if u.m.promoTx == nil {
+				ui.Text("晋级率还没取到（每 2 秒一轮，看状态条有没有错误段）").Style(style.TextColor(style.Palette.TextMuted))
+			} else {
+				ui.Text(fmtSprint(u.m.promoTx["summary"])).Style(style.TextColor(ColPromo), style.FontSize(13))
+				if n := fmtSprint(u.m.promoTx["note"]); n != "" {
+					ui.Text(n).Style(style.TextColor(ColNote), style.FontSize(12))
+				}
+				ui.Text(fmtSprint(u.m.promoTx["curve_note"])).Style(style.TextColor(ColNote), style.FontSize(12))
 			}
-			ui.Text(c, fmtSprint(u.m.promoTx["curve_note"])).TextColor(ColNote).FontSize(12)
-		}
-		// 曲线本体。Draw 里不取数、不改状态（只读 m.curve / m.promo / 两个勾选）。
-		// 旧口这张画布没有十字光标（charts.js 那条路上 st.pick 从没赋值），所以这里不接悬停。
-		box := ui.Box(c).Grow(1)
+			// 曲线本体。Draw 里不取数、不改状态（只读 m.curve / m.promo / 两个勾选）。
+			// 旧口这张画布没有十字光标（charts.js 那条路上 st.pick 从没赋值），所以这里不接悬停。
+		})
+		box := ui.Box().Style(style.Grow(1))
+		ui.Effect(func() { u.m.changed.promo.Get(); box.Repaint() })
 		box.Draw(func(p *ui.Painter, r ui.Rect) { u.paintCurve(p, r) })
 	})
 }
 
 // identView 辨识度页：概念 → 两组候选（二阶段龙头 / 新卡位）。
 // 卡片顺序、组顺序、每条四个字段全在 present.IdentCards，界面只排版。
-func (u *uiRuntime) identView(c *ui.Context) {
-	t := c.Theme()
+func (u *uiRuntime) identView() {
+
 	if len(u.m.ident) == 0 {
-		ui.Text(c, "辨识度卡片还没有：等周期快照（切到本页会取；顶栏「重算」可强推）").TextColor(t.TextMuted).Padding(8)
+		ui.Text("暂无辨识度信号，等待周期快照或新的候选").Style(style.TextColor(style.Palette.TextMuted), style.Padding(8))
 		return
 	}
-	ui.Scroll(c).Grow(1).Children(func() {
-		ui.Column(c).Gap(10).Padding(8).Children(func() {
+	ui.ScrollView().Style(style.Grow(1)).Children(func() {
+		ui.Column().Style(style.Gap(10), style.Padding(8)).Children(func() {
+
 			for _, card := range u.m.ident {
-				ui.Text(c, fmt.Sprint(card["concept"])).FontSize(13)
+				ui.Text(fmt.Sprint(card["concept"])).Style(style.FontSize(13))
 				if sub := fmt.Sprint(card["sub"]); sub != "" && sub != "<nil>" {
-					ui.Text(c, sub).TextColor(t.TextMuted).FontSize(11)
+					ui.Text(sub).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 				}
 				groups, _ := card["groups"].([]map[string]any)
 				for _, g := range groups {
-					ui.Text(c, fmt.Sprint(g["label"])).TextColor(t.TextMuted).FontSize(11)
+					ui.Text(fmt.Sprint(g["label"])).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 					items, _ := g["items"].([]map[string]any)
 					if len(items) == 0 {
-						ui.Text(c, "无候选").TextColor(t.TextMuted).FontSize(11) // 旧口空组就这么写
+						ui.Text("无候选").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11)) // 旧口空组就这么写
 						continue
 					}
 					for _, it := range items {
-						ui.Row(c).Gap(6).Children(func() {
-							ui.Text(c, fmt.Sprint(it["score"])).TextColor(ColAcc).FontSize(11)
-							ui.Text(c, fmt.Sprintf("%v  %v  %v", it["code"], it["name"], it["text"])).FontSize(11)
+						ui.Row().Style(style.Gap(6)).Children(func() {
+							ui.Text(fmt.Sprint(it["score"])).Style(style.TextColor(ColAcc), style.FontSize(11))
+							ui.Textf("%v  %v  %v", it["code"], it["name"], it["text"]).Style(style.FontSize(11))
 						})
 					}
 				}
@@ -262,31 +284,30 @@ func (u *uiRuntime) identView(c *ui.Context) {
 // tempView 情绪温度页：上图=温度折线、下图=880003 平均股价日K（画法与口径全在 temp_paint.go，
 // 照 charts.js:1327-1467 = app.js:662 那条 `ZTChart.tempAvg($('#cvTemp'), c.temp, c.avg || [], {})`），
 // 下面那张逐日明细列表**旧口没有**，这里留着当「图上读不出来的数一眼能查到」的兜底（也当空态证据）。
-func (u *uiRuntime) tempView(c *ui.Context) {
-	t := c.Theme()
+func (u *uiRuntime) tempView() {
 	rows := tempRowMaps(u.m)
-	ui.Column(c).Grow(1).Gap(6).Padding(8).AlignItems(ui.Stretch).Children(func() {
+	ui.Column().Style(style.Grow(1), style.Gap(6), style.Padding(8), style.Align(style.Stretch)).Children(func() {
 		// 页内 caption：句子照旧口 index.html:116（一个字没改）
-		ui.Text(c, "情绪温度（涨停相对 20 日均量 45 + 最高连板 30 + 封板率 25）"+
+		ui.Text("情绪温度（涨停相对 20 日均量 45 + 最高连板 30 + 封板率 25）"+
 			"—— 上图按要求只画折线（温度柱已取消）＋ 下图平均股价 880003").
-			TextColor(t.TextMuted).FontSize(12)
+			Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+
 		if len(rows) == 0 {
-			ui.Text(c, "情绪温度还没有：等周期快照（本页 60 秒内取一次）").TextColor(t.TextMuted).FontSize(12)
+			ui.Text("情绪温度还没有：等周期快照（本页 60 秒内取一次）").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
 			if e := cycleErr(u.m.cycle); e != "" {
-				ui.Text(c, "周期取数："+e).TextColor(ColWarn).FontSize(12)
+				ui.Text("周期取数："+e).Style(style.TextColor(ColWarn), style.FontSize(12))
 			}
 		}
-		// 画布本体。悬停读数要在 **build 期**读 PointerPosition（见 charts.go 文件头那条事实），
-		// 局部坐标用闭包带进 Draw，跟同一帧的 r（窗口坐标）换算。
-		box := ui.Box(c).Grow(3)
-		hx, hy, hover := box.PointerPosition()
-		box.Draw(func(p *ui.Painter, r ui.Rect) { u.paintTemp(p, r, hx, hy, hover) })
+		box := ui.Box().Style(style.Grow(3))
+
+		trackChart(box, u.paintTemp)
+
 		if len(rows) > 0 {
-			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).Gap(4).Children(func() {
+			ui.ScrollView().Style(style.Grow(1)).Children(func() {
+				ui.Column().Style(style.Gap(4)).Children(func() {
 					for _, row := range rows {
-						ui.Text(c, fmt.Sprintf("%v  涨停 %v ｜ 最高连板 %v ｜ 炸板 %v ｜ 温度 %v ｜ %v",
-							row["date"], row["zt_n"], row["lb_max"], row["broken"], row["temp"], row["label"])).FontSize(12)
+						ui.Textf("%v  涨停 %v ｜ 最高连板 %v ｜ 炸板 %v ｜ 温度 %v ｜ %v",
+							row["date"], row["zt_n"], row["lb_max"], row["broken"], row["temp"], row["label"]).Style(style.FontSize(12))
 					}
 				})
 			})

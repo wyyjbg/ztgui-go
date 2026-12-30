@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"sort"
 	"sync"
@@ -19,6 +20,9 @@ import (
 type StubSource struct {
 	cfg Config
 
+	netMu      sync.Mutex
+	workers    sync.WaitGroup
+	cancel     context.CancelFunc
 	mu         sync.Mutex
 	cli        *tdx.Client
 	universe   []tdx.CodeReq
@@ -80,14 +84,16 @@ func (s *StubSource) Start(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
+	ctx, s.cancel = context.WithCancel(ctx)
 	s.running = true
 	s.mu.Unlock()
 
 	if err := s.connect(); err != nil {
+		s.Stop()
 		s.setStatus(map[string]any{"running": false, "err": err.Error()})
 		return err
 	}
-	go s.loop(ctx)
+	s.workers.Go(func() { s.loop(ctx) })
 	return nil
 }
 
@@ -95,8 +101,25 @@ func (s *StubSource) Start(ctx context.Context) error {
 func (s *StubSource) Stop() {
 	s.mu.Lock()
 	s.running = false
-	s.mode = "off"
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
 	s.mu.Unlock()
+	s.workers.Wait()
+	s.closeSource()
+}
+
+func (s *StubSource) closeSource() {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	s.mu.Lock()
+	c := s.cli
+	s.cli = nil
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
 }
 
 func (s *StubSource) connect() error {
@@ -228,10 +251,12 @@ func (s *StubSource) loop(ctx context.Context) {
 		if err != nil {
 			s.setStatus(map[string]any{"err": err.Error(), "scan_ms": ms})
 			s.emitLog("扫描失败：" + err.Error())
-			time.Sleep(3 * time.Second)
-			s.mu.Lock()
-			s.cli = nil // 下轮重连
-			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			s.closeSource()
 			_ = s.connect()
 			continue
 		}
@@ -277,7 +302,9 @@ func (s *StubSource) scanOnce() (int, error) {
 		if end > len(univ) {
 			end = len(univ)
 		}
+		s.netMu.Lock()
 		qs, err := cli.Quotes(univ[i:end])
+		s.netMu.Unlock()
 		if err != nil {
 			return scanned, err
 		}
@@ -338,6 +365,7 @@ func (s *StubSource) touch(code string, one map[string]any, lim float64, now str
 			s.firstSeal[code] = now
 		}
 	}
+	wasSealed := s.lastSeen[code]
 	s.lastSeen[code] = true
 	amt := 0.0
 	if bv, ok := one["bid_vol1"].(int64); ok {
@@ -354,8 +382,13 @@ func (s *StubSource) touch(code string, one map[string]any, lim float64, now str
 		"first_seal_src": "poll", "lianban": "", "style_blocks": "-", "concept_blocks": "-",
 	}
 	s.rows[code] = row
-	if s.cfg.Emit != nil {
-		s.cfg.Emit("alert:seal", row)
+	if s.cfg.Emit != nil && !wasSealed {
+		kind := "首次封板"
+		if s.openCount[code] > 0 {
+			kind = "回封"
+		}
+		s.cfg.Emit("alert:seal", map[string]any{"time": now, "event": kind, "name": row["name"],
+			"code": code, "price": row["price"], "seal_amount": amt})
 	}
 	return row
 }
@@ -368,6 +401,8 @@ func (s *StubSource) drop(code string, one map[string]any, lim float64, now stri
 	if !ok {
 		return nil
 	}
+	row = maps.Clone(row)
+	s.rows[code] = row
 	s.lastSeen[code] = false
 	row["status"] = "fall"
 	row["price"] = one["price"]
@@ -385,7 +420,7 @@ func (s *StubSource) Rows() []map[string]any {
 	defer s.mu.Unlock()
 	out := make([]map[string]any, 0, len(s.rows))
 	for _, r := range s.rows {
-		out = append(out, r)
+		out = append(out, maps.Clone(r))
 	}
 	order := map[string]int{"sealed": 0, "touch": 1, "fall": 2}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -442,6 +477,8 @@ func (s *StubSource) emitLog(text string) {
 
 // ChartMinute 某天分时（0x0fb4，含当天）。
 func (s *StubSource) ChartMinute(market int, code string, date int) map[string]any {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	s.mu.Lock()
 	cli := s.cli
 	s.mu.Unlock()
@@ -468,6 +505,8 @@ func (s *StubSource) ChartMinute(market int, code string, date int) map[string]a
 
 // ChartDay 日K（0x052d）。
 func (s *StubSource) ChartDay(market int, code string, count int) map[string]any {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	s.mu.Lock()
 	cli := s.cli
 	s.mu.Unlock()

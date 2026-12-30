@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,13 +20,28 @@ import (
 // Backend is the Windows (Win32 + WebView2) implementation of
 // platform.Backend.
 type Backend struct {
-	h       platform.AppHandler
-	name    string
-	appHwnd uintptr // hidden window receiving app level messages
+	h    platform.AppHandler
+	name string
+	// background is AppOptions.Background (mygo dev -background):
+	// ShowInactive orders windows in behind another app's foreground
+	// window (behindForeground).
+	background bool
+	appHwnd    uintptr // hidden window receiving app level messages
+	// msg is the message Run's loop takes, on the heap: the window
+	// procedures GetMessageW and DispatchMessageW call may grow the stack.
+	msg     msg
 	running bool
 	// exiting is set by Exiting: the windows get only the default
 	// window procedure while they are destroyed.
 	exiting bool
+
+	// postMu synchronizes background posts to appHwnd (Signal, Wake, post,
+	// network and compositor notifications) with Exiting closing posting and
+	// destroying appHwnd. Readers hold RLock across PostMessageW; Exiting
+	// acquires Lock to set postClosed before tearing down trays and windows,
+	// and again to clear appHwnd.
+	postMu     sync.RWMutex
+	postClosed bool
 
 	signaled atomic.Bool
 	// posted are the functions post runs on the main thread.
@@ -33,6 +49,9 @@ type Backend struct {
 	posted   []func()
 
 	windows map[uintptr]*window // by HWND
+	// uncloaked tells that a window uncloaked since the test hooks last
+	// waited for DWM to compose it (awaitShown).
+	uncloaked bool
 	// languages are those SetLanguages told: the first is the language
 	// of the WebView2 environment, once made.
 	languages []string
@@ -75,7 +94,13 @@ type Backend struct {
 	taskbarFailed        bool
 	taskbarButtonCreated uint32
 
-	watchingPower    bool
+	watchingPower bool
+	// keepRunning counts the KeepRunning holders, and throttlingBefore is
+	// the power throttling policy the process had before the first of
+	// them, if throttlingKnown, which the last release puts back (power.go).
+	keepRunning      int
+	throttlingBefore powerThrottlingState
+	throttlingKnown  bool
 	clipboardChanged func()
 	notifications    map[string]*notification
 
@@ -87,9 +112,9 @@ type Backend struct {
 	// captions are the windows of the controls of windows with a hidden
 	// title bar (titlebar.go), captionFonts their glyphs by DPI.
 	captions map[uintptr]*captionBar
-	// topEdges are the windows over the top resize borders of windows
-	// without a caption (topedge.go), and their windows.
-	topEdges     map[uintptr]*window
+	// edges are the windows over the resize borders of windows without a
+	// caption (topedge.go), and their windows.
+	edges        map[uintptr]*window
 	captionFonts map[int]captionFont
 	// menuFonts are the fonts of the menu items MyGo draws by DPI,
 	// menuExtra how much Windows widens them by DPI, and menuBrushes the
@@ -103,11 +128,13 @@ type Backend struct {
 	// MyGo is showing: TrackPopupMenuEx runs the menu loop that creates
 	// their windows, and their submenus', unlike the loops of a menu bar's
 	// dropdowns and of Windows' window menu, which are not MyGo's
-	// (menuProc).
+	// (menuProc). popupDPI is the DPI of the monitor the popup shows on
+	// while one does, 0 otherwise (trackPopup).
 	menuHook    uintptr
 	menuGlass   bool
 	menuWindows map[uintptr]*menuWindow
 	popups      int
+	popupDPI    int
 	// comp shows the controls of windows with a material behind them
 	// (compositor.go). compRetry is when to try making it again after
 	// compFails failures in a row, and composeAt when timerCompose draws
@@ -134,7 +161,7 @@ func New() *Backend {
 		menus:         newMenuTable(),
 		themeSource:   "system",
 		captions:      map[uintptr]*captionBar{},
-		topEdges:      map[uintptr]*window{},
+		edges:         map[uintptr]*window{},
 		captionFonts:  map[int]captionFont{},
 		surfaces:      map[uintptr]*surface{},
 	}
@@ -147,6 +174,7 @@ func (b *Backend) IsMainThread() bool { return currentThreadID() == mainThreadID
 func (b *Backend) Init(h platform.AppHandler, opts platform.AppOptions) error {
 	b.h = h
 	b.name = opts.Name
+	b.background = opts.Background
 	theBackend = b
 	procCoInitializeEx.Call(0, coinitApartmentThreaded)
 	if has(procSetProcessDpiAwarenessContext) {
@@ -156,10 +184,14 @@ func (b *Backend) Init(h platform.AppHandler, opts platform.AppOptions) error {
 	if err := registerClasses(); err != nil {
 		return err
 	}
-	b.appHwnd = createWindow(0, appClass, "", wsOverlapped, 0, 0, 0, 0, 0)
-	if b.appHwnd == 0 {
+	hwnd := createWindow(0, appClass, "", wsOverlapped, 0, 0, 0, 0, 0)
+	if hwnd == 0 {
 		return fmt.Errorf("mygo: cannot create the application window")
 	}
+	b.postMu.Lock()
+	b.appHwnd = hwnd
+	b.postClosed = false
+	b.postMu.Unlock()
 	b.taskbarCreated = registerWindowMessage("TaskbarCreated")
 	b.taskbarButtonCreated = registerWindowMessage("TaskbarButtonCreated")
 	b.applyMenuTheme() // for the menus of trays too, before any window
@@ -181,14 +213,14 @@ func (b *Backend) whenEnvironment(fn func()) {
 func (b *Backend) Run() error {
 	b.running = true
 	postMessage(b.appHwnd, wmAppReady, 0, 0)
-	var m msg
+	get, translate, dispatch := procGetMessageW.Addr(), procTranslateMessage.Addr(), procDispatchMessageW.Addr()
+	m := uintptr(unsafe.Pointer(&b.msg))
 	for {
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
+		if r := callN(get, m, 0, 0, 0); int32(r) <= 0 {
 			break
 		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		callN(translate, m)
+		callN(dispatch, m)
 	}
 	b.running = false
 	return nil
@@ -196,21 +228,56 @@ func (b *Backend) Run() error {
 
 // Quit ends the event loop. Modal loops (dialogs, menus) end too: they
 // forward WM_QUIT to the loop they run in.
-func (b *Backend) Quit() { procPostQuitMessage.Call(0) }
-
-func (b *Backend) Signal() {
-	if b.appHwnd == 0 || !b.signaled.CompareAndSwap(false, true) {
+func (b *Backend) Quit() {
+	if proxyQuitHook != nil && proxyQuitHook(b, false) {
 		return
 	}
-	postMessage(b.appHwnd, wmAppDispatch, 0, 0)
+	procPostQuitMessage.Call(0)
+}
+
+var proxyQuitHook func(*Backend, bool) bool
+
+const timerProxyQuit = 0x5058
+
+// postAppMessage posts a message to the hidden application window; replaced
+// in tests.
+var postAppMessage = postMessage
+
+// postApp posts a message to the hidden application window if it is still
+// accepting posts (before Exiting closes posting). Safe from any goroutine.
+func (b *Backend) postApp(m uint32, w, l uintptr) bool {
+	b.postMu.RLock()
+	defer b.postMu.RUnlock()
+	if b.postClosed || b.appHwnd == 0 {
+		return false
+	}
+	postAppMessage(b.appHwnd, m, w, l)
+	return true
+}
+
+func (b *Backend) Signal() {
+	b.postMu.RLock()
+	defer b.postMu.RUnlock()
+	if b.postClosed || b.appHwnd == 0 || !b.signaled.CompareAndSwap(false, true) {
+		return
+	}
+	postAppMessage(b.appHwnd, wmAppDispatch, 0, 0)
 }
 
 // post runs fn on the main thread, for the backend's own goroutines.
 func (b *Backend) post(fn func()) {
+	b.postMu.RLock()
+	defer b.postMu.RUnlock()
+	if b.postClosed {
+		return
+	}
 	b.postedMu.Lock()
 	b.posted = append(b.posted, fn)
+	first := len(b.posted) == 1
 	b.postedMu.Unlock()
-	postMessage(b.appHwnd, wmAppRun, 0, 0)
+	if first && b.appHwnd != 0 {
+		postAppMessage(b.appHwnd, wmAppRun, 0, 0)
+	}
 }
 
 func (b *Backend) runPosted() {
@@ -224,16 +291,22 @@ func (b *Backend) runPosted() {
 }
 
 func (b *Backend) Step() {
-	procMsgWaitForMultipleObjectsEx.Call(0, 0, 500, qsAllInput, mwmoInputAvailable)
+	step(500)
+}
+
+// step waits for input and dispatches it. On quit it leaves WM_QUIT
+// for the outer event loop and tells a nested caller to stop waiting.
+func step(timeout uintptr) bool {
+	procMsgWaitForMultipleObjectsEx.Call(0, 0, timeout, qsAllInput, mwmoInputAvailable)
 	var m msg
 	for {
 		r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, pmRemove)
 		if r == 0 {
-			return
+			return true
 		}
 		if m.Message == wmQuit {
 			procPostQuitMessage.Call(m.WParam) // for the loop running outside
-			return
+			return false
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
@@ -241,9 +314,7 @@ func (b *Backend) Step() {
 }
 
 func (b *Backend) Wake() {
-	if b.appHwnd != 0 {
-		postMessage(b.appHwnd, wmAppWake, 0, 0)
-	}
+	b.postApp(wmAppWake, 0, 0)
 }
 
 func (b *Backend) App() platform.AppController   { return appController{b} }
@@ -320,12 +391,12 @@ func wndProc(hwnd, m, wp, lp uintptr) uintptr {
 			if r, ok := c.message(hwnd, uint32(m), wp, lp); ok {
 				return r
 			}
-		} else if w := b.topEdges[hwnd]; w != nil {
-			if r, ok := w.topEdgeMessage(uint32(m), wp, lp); ok {
+		} else if w := b.edges[hwnd]; w != nil {
+			if r, ok := w.edgeMessage(hwnd, uint32(m), wp, lp); ok {
 				return r
 			}
 		} else if s := b.surfaces[hwnd]; s != nil {
-			if r, ok := s.message(hwnd, uint32(m), wp, lp); ok {
+			if r, ok := s.penOrMessage(hwnd, uint32(m), wp, lp); ok {
 				return r
 			}
 		}
@@ -334,36 +405,55 @@ func wndProc(hwnd, m, wp, lp uintptr) uintptr {
 	return r
 }
 
-// Exiting destroys the windows of MyGo's classes still there, the hidden
-// application window last, before the process exits (#1896). A window
-// left alive takes its Go window procedure into ExitProcess: a DLL that
-// destroys a child of it while it unloads (an input method's helper
-// window, a child of the application window) has Windows call that
-// procedure on the thread already inside the runtime's exit, and the
-// runtime deadlocks there, leaving the process behind. Destroyed now, the
-// children go with them while the runtime still runs. Nothing of the app
-// handles their messages anymore: the app has finished.
+// Exiting stops background posts to the hidden application window, removes
+// active tray icons, and destroys the windows of MyGo's classes still there,
+// the hidden application window last, before the process exits (#1896). A
+// window left alive takes its Go window procedure into ExitProcess: a DLL that
+// destroys a child of it while it unloads (an input method's helper window, a
+// child of the application window) has Windows call that procedure on the
+// thread already inside the runtime's exit, and the runtime deadlocks there,
+// leaving the process behind. Destroyed now, the children go with them while
+// the runtime still runs. Nothing of the app handles their messages anymore:
+// the app has finished.
 func (b *Backend) Exiting() {
-	if b.exiting || b.appHwnd == 0 {
+	b.postMu.RLock()
+	hwnd := b.appHwnd
+	closed := b.postClosed
+	b.postMu.RUnlock()
+	if closed || hwnd == 0 {
 		return
 	}
-	thread, _, _ := procGetWindowThreadProcessId.Call(b.appHwnd, 0)
+	thread, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
 	if uint32(thread) != currentThreadID() {
 		return // a window can be destroyed only on its own thread
 	}
+	if b.exiting {
+		return
+	}
 	b.exiting = true
+	b.postMu.Lock()
+	b.postClosed = true
+	b.postMu.Unlock()
+	b.postedMu.Lock()
+	b.posted = nil
+	b.postedMu.Unlock()
+	for _, t := range b.trays {
+		t.Destroy()
+	}
 	var hwnds []uintptr
-	enum := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		if hwnd != b.appHwnd && ownClass(hwnd) {
-			hwnds = append(hwnds, hwnd)
+	enum := syscall.NewCallback(func(w, _ uintptr) uintptr {
+		if w != hwnd && ownClass(w) {
+			hwnds = append(hwnds, w)
 		}
 		return 1
 	})
 	procEnumThreadWindows.Call(thread, enum, 0)
-	for _, hwnd := range append(hwnds, b.appHwnd) {
-		procDestroyWindow.Call(hwnd)
+	for _, w := range append(hwnds, hwnd) {
+		procDestroyWindow.Call(w)
 	}
+	b.postMu.Lock()
 	b.appHwnd = 0
+	b.postMu.Unlock()
 }
 
 // ownClass reports whether hwnd is of one of the window classes that
@@ -372,12 +462,7 @@ func ownClass(hwnd uintptr) bool {
 	var buf [64]uint16
 	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	name := syscall.UTF16ToString(buf[:n])
-	for _, c := range []string{appClass, windowClass, captionClass, flyoutShadowClass} {
-		if name == c {
-			return true
-		}
-	}
-	return false
+	return slices.Contains([]string{appClass, windowClass, captionClass, flyoutShadowClass}, name)
 }
 
 // appMessage handles the messages of the application window.
@@ -429,6 +514,7 @@ func (b *Backend) appMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 			b.traysAppearance()
 		case lp != 0 && wstr(lp) == settingIntl:
 			// The display languages or the regional formats.
+			b.dropMenuFonts()
 			b.h.LocaleChanged()
 		case preferencesChanged(wp, lp):
 			b.h.ThemeChanged()
@@ -438,6 +524,10 @@ func (b *Backend) appMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 		b.h.DisplaysChanged()
 		return 0, false
 	case wmTimer:
+		if wp == timerProxyQuit && proxyQuitHook != nil {
+			proxyQuitHook(b, true)
+			return 0, true
+		}
 		if wp == timerCompose {
 			b.recompose()
 			return 0, true
@@ -457,19 +547,17 @@ func (b *Backend) appMessage(m uint32, wp, lp uintptr) (uintptr, bool) {
 	case wmEndSession:
 		if wp != 0 {
 			b.h.Terminating()
+			if lp&endSessionCloseApp != 0 {
+				// Restart Manager waits for the process to exit. Terminating
+				// already destroyed the hidden window that Quit can use to
+				// drain proxies, so stop the message loop directly.
+				procPostQuitMessage.Call(0)
+			}
 		}
 		return 0, true
 	}
 	if m == b.taskbarCreated && m != 0 {
-		// Explorer restarted: the notification area forgot our icons. A
-		// temporary icon, which only carries a notification's balloon, has
-		// lost that balloon with the rest of explorer, so it is not added
-		// again: what is left of it is reclaimed on its own timer.
-		for _, t := range b.trays {
-			if t.added && !t.temporary {
-				t.add()
-			}
-		}
+		b.taskbarReset()
 		return 0, true
 	}
 	return 0, false
@@ -571,9 +659,18 @@ func (a appController) Unhide() {
 	a.b.hidden = nil
 }
 
-func (a appController) IsHidden() bool        { return len(a.b.hidden) > 0 }
-func (a appController) SetBadge(label string) { a.b.badge = label }
-func (a appController) Badge() string         { return a.b.badge }
+func (a appController) IsHidden() bool { return len(a.b.hidden) > 0 }
+func (a appController) SetBadge(label string) {
+	a.b.badge = label
+	if badgeApply == nil {
+		return
+	}
+	for _, w := range a.b.windows {
+		badgeApply(w)
+	}
+}
+
+func (a appController) Badge() string { return a.b.badge }
 
 // IsActive reports whether the window in front is one of the app's.
 func (a appController) IsActive() bool {
@@ -628,18 +725,19 @@ func (a appController) SetDockIcon(png []byte) error {
 }
 
 func (a appController) ShowAboutPanel(o platform.AboutPanelOptions) {
-	detail := o.ApplicationVersion
+	var detail strings.Builder
+	detail.WriteString(o.ApplicationVersion)
 	if o.Version != "" {
-		detail += " (" + o.Version + ")"
+		detail.WriteString(" (" + o.Version + ")")
 	}
 	for _, s := range []string{o.Copyright, o.Credits} {
 		if s != "" {
-			detail += "\n" + s
+			detail.WriteString("\n" + s)
 		}
 	}
 	tx := platform.CurrentTexts()
 	title := strings.Replace(tx.About, "\x00", o.ApplicationName, 1)
-	a.b.messageBox(0, &platform.MessageBoxOptions{Type: "info", Title: title, Message: o.ApplicationName, Detail: detail, Buttons: []string{tx.OK}})
+	a.b.messageBox(0, &platform.MessageBoxOptions{Type: "info", Title: title, Message: o.ApplicationName, Detail: detail.String(), Buttons: []string{tx.OK}})
 }
 
 // Package reads the version resource `mygo build` embeds in the

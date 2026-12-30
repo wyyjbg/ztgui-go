@@ -1,6 +1,6 @@
 package uiapp
 
-// view.go —— 每帧重跑的界面树（MyGo 是 immediate-mode-ish：状态在 Model 里，view 只画）。
+// view.go 构建保留式视图。窗口结构只挂载一次，数据由局部信号更新。
 //
 // 骨架**照旧界面逐段对齐**（前端功能清单 §2）：
 //   品牌栏 + 顶栏控件（§2.1）→ 页签条 → 常驻晋级率条（§2.3）→ 主区（左页签内容 + 右详情/图表）→ 页脚（§2.4）
@@ -8,52 +8,54 @@ package uiapp
 // 色值全部来自 style.css:2-8（见 theme.go），别在界面代码里现调颜色。
 
 import (
-	"log"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// view 一帧。绝不取数（见包注释规矩 1）。
-func (u *uiRuntime) view(c *ui.Context) {
-	if u.frames == 0 {
+// view 在窗口挂载时执行，业务取数由后台完成。
+func (u *uiRuntime) view() {
+	u.viewContext.Store(ui.Current())
+	if u.mounts == 0 {
 		u.m.firstPaint = time.Since(u.m.bootAt)
 		logFirstPaint(u.m.firstPaint)
-		u.footLeft = "窗口就绪" // 旧口首帧后固定这四个字（前端功能清单 §2.4）
+		u.footLeft = "窗口就绪"
 	}
-	u.frames++
-	if u.frames <= 3 || u.frames%120 == 0 {
-		// 帧数是最基础的自证：MyGo 在窗口不可见时**一帧都不画**（spike 实测），
-		// 「界面空白」要先分清是没帧、还是有一帧但里面没数据。
-		log.Printf("帧=%d（view 被调过）", u.frames)
-	}
-	// **每帧**都要染主题：MyGo 的 Theme() 是「本帧的主题」，每帧开头重置回系统外观
-	// （vendor ui/context.go:132 与 :344 的注释）。只在第一帧染一次的话，从第二帧起
-	// 窗口就变回白底 —— 截图上看着「主题没生效」正是这个（真窗口第一帧确实是深色）。
-	applyBrandTheme(c)
-
-	// F5：旧界面**唯一**的键盘绑定（app.js:1496-1498：F5 → location.reload()）。
-	// 原生界面没有「刷新页面」这回事，等价动作 = 图表强制重取 + 踢取数泵立刻跑一拍。
-	// MyGo 的 `c.KeyDown` 只说「按住没有」（input.go:2352），所以自己找上升沿；
-	// 读了它之后按键状态变化会自己来一帧，不需要定时器。
-	held := c.KeyDown(ui.KeyF5)
-	if held && !u.f5Held {
+	u.mounts++
+	applyBrandTheme()
+	ui.Shortcut(0, ui.KeyF5, func() {
 		u.m.needCharts = true
 		u.requestRefresh()
-		if u.shell.App != nil {
-			u.shell.App.Log("info", "[界面] F5：立刻取一轮（旧口这里是 location.reload）")
+		if u.shell != nil && u.shell.App != nil {
+			u.shell.App.Log("info", "[界面] F5 刷新行情")
 		}
-	}
-	u.f5Held = held
-
-	t := c.Theme()
-	ui.Column(c).Fill().Gap(0).Background(t.Background).Children(func() {
-		u.brandBar(c)
-		u.tabBar(c)
-		u.headerLines(c) // 晋级率行 + 站点行（状态条十段）：**只有涨停列表页挂**，见 headerLines 的注释
-		u.mainPanes(c)
-		u.footBar(c)
 	})
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0), style.Background(style.Palette.Background)).Children(func() {
+		u.brandBar()
+		u.tabBar()
+		// 切页只替换内容区。顶栏、搜索焦点和页脚保留在窗口中。
+		ui.DynamicOn(u.m.active.Get, func(_ int) { u.headerLines(); u.mainPanes() })
+		u.footBar()
+	})
+}
+
+// 数据本身由业务模型持有。按区域订阅，只有结构变化的子树需要重新挂载。
+func section(change *ui.Signal[struct{}], build func()) {
+	ui.Dynamic(func() { change.Get(); build() })
+}
+
+func splitSignal(p *float32, lo, hi float32) *ui.Signal[float32] {
+	clampSplit(p, lo, hi)
+	size := ui.NewSignal(*p)
+	ui.Watch(size.Get, func(v, _ float32) {
+		*p = v
+		clampSplit(p, lo, hi)
+		if *p != v {
+			size.Set(*p)
+		}
+	})
+	return size
 }
 
 // headerLines 顶部那两行：常驻晋级率条（§2.3）+ 状态条十段（§2.2，旧口 index.html:34）。
@@ -68,12 +70,12 @@ func (u *uiRuntime) view(c *ui.Context) {
 // （promo_paint.go:375），分母来源那句在 `curve_note` 里，摘要行只是重复一遍。
 // 反过来，涨停列表页留着：那一页的行是主角，抬头一眼要能看到「今天几张板、分母谁给的、
 // 站点通不通、这轮扫了几毫秒」。
-func (u *uiRuntime) headerLines(c *ui.Context) {
+func (u *uiRuntime) headerLines() {
 	if !u.headerLinesVisible() {
 		return
 	}
-	u.promoBar(c)
-	u.statusBarInto(c)
+	section(&u.m.changed.promo, u.promoBar)
+	section(&u.m.changed.header, u.statusBarInto)
 }
 
 // headerLinesVisible 这两行只在「涨停列表」页挂（下标越界一律当作不挂）。
@@ -101,38 +103,24 @@ func clampSplit(p *float32, lo, hi float32) {
 	}
 }
 
-// mainPanes 页签主体 +（只在涨停列表/走势两页才有的）右侧详情与图表。
-//
-// **左右占比可以用鼠标拖**：MyGo 自带 `SplitPercent`（vendor ui/split.go:26-33）——
-// 一条 1 DIP 的分隔线 + 一个 1.5 DIP 的拖拽柄（柄上带 `CursorResizeEW`，指针靠近就变双向箭头），
-// 拖动改的就是 `Model.sidePct`（0..100，左边那块占的百分比），每 2.5 DIP 一档还能用方向键微调
-// （分隔线是 `RoleSplitter`、可聚焦：split.go:177-195），**双击分隔线回到 `SplitReset` 说的默认**（66/34）。
-//
-// 为什么选 Percent 版而不是定 DIP 版（`Split`）：定 DIP 版拖完是「左边固定多少像素」，
-// 窗口一放大右边就自己变宽；Percent 版两边跟着窗口一起缩，而「占比」正是你要调的那个东西。
-// 默认 66/34 不是拍的：旧口 `#side{flex:0 0 34%;min-width:330px}`（style.css:117）就是右侧 34%
-// ——旧口只有这个比例写死在 CSS 里、拖不动，这边保留同一个默认、把「拖」补上。
-//
-// 两条必须留住的布局约束（都踩过，别改）：① 每一块的内容都要 `Fill()`——Split 的 pane 是 `ui.Box`
-// （= 一列，api_gen.go:1009），不 Fill 就不铺满那一格；② 要 `AlignItems(Stretch)`——不写它 `Table`
-// 会按「所有行的自然高度」把自己撑开、虚拟滚动失效（见 grid.go 坑①；Split 内部的 row 已经 Stretch，
-// 但这层 Column 是自己加的，得自己写）。
-func (u *uiRuntime) mainPanes(c *ui.Context) {
+// mainPanes 在涨停列表和板块走势两页挂载右侧详情和图表。
+func (u *uiRuntime) mainPanes() {
+
 	if !u.sideVisible() {
-		ui.Column(c).Grow(1).MinWidth(0).AlignItems(ui.Stretch).Children(func() {
-			u.tabBody(c)
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Stretch)).Children(func() {
+			u.tabBody()
 		})
 		return
 	}
-	clampSplit(&u.m.sidePct, sidePctMin, sidePctMax)
-	ui.SplitPercent(c, &u.m.sidePct,
+
+	ui.SplitPercent(splitSignal(&u.m.sidePct, sidePctMin, sidePctMax),
 		func() {
-			ui.Column(c).Fill().AlignItems(ui.Stretch).Children(func() { u.tabBody(c) })
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Stretch)).Children(func() { u.tabBody() })
 		},
 		func() {
-			ui.Column(c).Fill().AlignItems(ui.Stretch).Children(func() { u.sidePanel(c) })
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Stretch)).Children(func() { u.sidePanel() })
 		},
-	).Grow(1).MinWidth(0).SplitReset(sideSplitDefault)
+	).Reset(sideSplitDefault).Style(style.Grow(1), style.MinWidth(0))
 }
 
 // brandBar 顶栏（首行）。**2026-12-01 按用户要求精简：只剩「过滤」和「导出 CSV」两个功能框**
@@ -147,83 +135,77 @@ func (u *uiRuntime) mainPanes(c *ui.Context) {
 //
 // 只删界面这一侧：api 的 StartScan/StopScan/SetMode/CycleSnapshot 与 CLI 的 --mode/--start/
 // --interval 都还在 —— Wails 回滚口和命令行在用（用户 2026-12-01 确认的删除范围）。
-func (u *uiRuntime) brandBar(c *ui.Context) {
-	t := c.Theme()
-	ui.Row(c).Gap(8).Padding(8, 6).Children(func() {
-		ui.Text(c, "涨停盯盘").FontSize(15)
-		ui.Text(c, "Go").TextColor(t.TextMuted).FontSize(11)
+func (u *uiRuntime) brandBar() {
+	ui.Row().Style(style.Gap(8), style.Padding(8, 6)).Children(func() {
+		ui.Text("涨停盯盘").Style(style.FontSize(15))
+		ui.Text("Go").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 
-		ui.Text(c, "过滤").TextColor(t.TextMuted).FontSize(12)
-		ui.SearchField(c, &u.m.filterText)
-		if u.m.filterApplied != u.m.filterText {
-			u.m.filterApplied = u.m.filterText
-			u.m.setFilter(u.m.filterText)
-		}
-		if ui.Button(c, "导出 CSV").Clicked() {
+		ui.Text("过滤").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+
+		query := ui.NewSignal(u.m.filterText)
+		ui.SearchField(query).Placeholder("代码、名称或板块").Label("过滤股票").Style(style.Width(228)).OnChange(func() {
+			u.m.setFilter(query.Peek())
+			u.m.bits = u.presentBits(u.m.status, u.m.grid.Visible())
+			u.m.changed.header.Notify()
+			u.m.changed.footer.Notify()
+			if u.m.needCharts {
+				u.requestRefresh()
+			}
+		})
+		ui.Button("导出 CSV").OnClick(func() {
 			u.exportCSVToFile()
-		}
+		})
 	})
 }
 
 // tabBar 页签条。用 ui.Tabs（绑定到 Model.tab 的下标）。
-func (u *uiRuntime) tabBar(c *ui.Context) {
-	labels := make([]string, len(u.m.tabsOn))
-	copy(labels, u.m.tabsOn)
-	before := u.m.tab
-	ui.Tabs(c, &u.m.tab, labels...)
-	// **ui.Tabs 直接写我们的字段**（点一下、按左右键、Home/End 都算，见 vendor ui/base.go:260
-	// 那处钳位），所以它绕过了 Model.setTab —— 那条路上的日志与「踢闸门」都不会发生。
-	// 这里补一条：页签变了就记账，换 UI 期间「页面空了」先分清是切了页还是没取到数。
-	if u.m.tab != before && u.m.tab >= 0 && u.m.tab < len(u.m.tabsOn) {
-		log.Printf("界面：页签 %s → %s（页签条改的下标）", u.m.tabsOn[before], u.m.tabsOn[u.m.tab])
-	}
-	// ui.Tabs 只改下标；页签专属数据的补取在 fetchRound 里按 tab 判断（切页最多等半拍）。
+func (u *uiRuntime) tabBar() {
+	ui.Tabs(u.m.active, u.m.tabsOn...)
+	ui.Watch(u.m.active.Get, func(i, _ int) {
+		if u.m.setTab(i) {
+			u.requestRefresh()
+		}
+	})
 }
 
-// promoBar 晋级率那行（§2.3：左边金色 summary，右边灰色 note）。
-// 旧口挂在统计条第二行、所有页都在；这边**只在涨停列表页画**（见 headerLines）。
-func (u *uiRuntime) promoBar(c *ui.Context) {
+func (u *uiRuntime) promoBar() {
 	summary, note := "晋级率：计算中…", ""
 	if u.m.promoTx != nil {
 		summary = fmtSprint(u.m.promoTx["summary"])
 		note = fmtSprint(u.m.promoTx["note"])
 	}
-	ui.Row(c).Gap(10).Padding(4, 6).Children(func() {
-		ui.Text(c, summary).TextColor(ColPromo).FontSize(13)
+	ui.Row().Style(style.Gap(10), style.Padding(4, 6)).Children(func() {
+		ui.Text(summary).Style(style.TextColor(ColPromo), style.FontSize(13))
 		if note != "" {
-			ui.Text(c, note).TextColor(ColNote).FontSize(12)
+			ui.Text(note).Style(style.TextColor(ColNote), style.FontSize(12))
 		}
 	})
 }
 
 // footBar 页脚两段（§2.4）+ 一行诊断（换 UI 期间必须能看到「现在取到没有、几行、渲染了多少」）。
-func (u *uiRuntime) footBar(c *ui.Context) {
-	t := c.Theme()
-	foot := presentFootRight(u.m)
-	ui.Row(c).Gap(14).Padding(5, 8).Background(t.Surface).Children(func() {
-		ui.Text(c, u.footLeft).TextColor(t.TextMuted).FontSize(12)
-		ui.Text(c, foot).TextColor(t.TextMuted).FontSize(12)
-		ui.Text(c, u.diagLine()).TextColor(t.TextMuted).FontSize(11)
+func (u *uiRuntime) footBar() {
+	ui.Row().Style(style.Gap(14), style.Padding(5, 8), style.Background(style.Palette.Surface)).Children(func() {
+		ui.Text(u.footLeft).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+		ui.Text(func() string { u.m.changed.footer.Get(); return presentFootRight(u.m) }).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+		ui.Text(func() string { u.m.changed.footer.Get(); return u.diagLine() }).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 	})
 }
 
-// statusBar 状态条十段（present 出口，一段都不在界面里造句子）。
-// 段间分隔与 <b> 的切分都在 present_wire/statusBitMap 那套口径里，这里只把「标签 弱色 + 值 正文色」画出来。
-func (u *uiRuntime) statusBarInto(c *ui.Context) {
-	t := c.Theme()
-	ui.Row(c).Gap(14).Padding(6, 8).Background(t.Surface).Children(func() {
+func (u *uiRuntime) statusBarInto() {
+	ui.Row().Style(style.Gap(14), style.Padding(6, 8), style.Background(style.Palette.Surface)).Children(func() {
+
 		for _, b := range u.m.bits {
 			if b.Class == "err" {
-				ui.Text(c, b.Text).TextColor(ColWarn).FontSize(12)
+				ui.Text(b.Text).Style(style.TextColor(ColWarn), style.FontSize(12))
 				continue
 			}
 			i := indexSpace(b.Text)
 			if i < 0 {
-				ui.Text(c, b.Text).TextColor(t.Text).FontSize(12)
+				ui.Text(b.Text).Style(style.TextColor(style.Palette.Text), style.FontSize(12))
 				continue
 			}
-			ui.Text(c, b.Text[:i]).TextColor(t.TextMuted).FontSize(12)
-			ui.Text(c, b.Text[i+1:]).TextColor(t.Text).FontSize(12)
+			ui.Text(b.Text[:i]).Style(style.TextColor(style.Palette.TextMuted), style.FontSize(12))
+			ui.Text(b.Text[i+1:]).Style(style.TextColor(style.Palette.Text), style.FontSize(12))
 		}
 	})
 }
@@ -257,22 +239,23 @@ func (u *uiRuntime) sideVisible() bool {
 // MyGo 先前写死 `Height(230)` + 剩余，其实偏离了旧口——这次一并改回 1:1，并且加上可拖。
 // 双击两图之间那条横线回到 1:1。上下软限位是 20%..80%（见上面 clampSplit 那段）：
 // MyGo 自己的硬下限只有「各留 40 DIP」（split.go:78），对两张图来说太宽了——挤到 40 DIP 那张图就等于没有。
-func (u *uiRuntime) sidePanel(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Gap(8).Padding(6).Children(func() {
-		if s := u.m.sideInfoNow(); s == "" {
-			ui.Text(c, "点一行看详情（选中后右侧图表跟着走）").TextColor(t.TextMuted).FontSize(12)
-		} else {
-			ui.Text(c, s).TextColor(t.Text).FontSize(12)
-		}
-		// 能拖这件事得写在脸上：分隔线只有 1 DIP，不写现场根本不知道可以拖。
-		ui.Text(c, "拖左右之间那条竖线=改「表 / 图表」占比；拖两图之间那条横线=改「分时 / 日K」占比；双击=回默认（66/34、1:1）").
-			TextColor(t.TextMuted).FontSize(11)
-		clampSplit(&u.m.chartPct, chartPctMin, chartPctMax)
-		ui.SplitVerticalPercent(c, &u.m.chartPct,
-			func() { u.drawMinute(c) },
-			func() { u.drawKline(c) },
-		).Grow(1).MinHeight(0).SplitReset(chartSplitDefault)
+func (u *uiRuntime) sidePanel() {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(8), style.Padding(6)).Children(func() {
+
+		ui.Text(func() string {
+			u.m.changed.detail.Get()
+			if info := u.m.sideInfoNow(); info != "" {
+				return info
+			}
+			return "点一行看详情（选中后右侧图表跟着走）"
+		}).Style(style.TextColor(style.Palette.Text), style.FontSize(12))
+		ui.Text("拖左右之间那条竖线=改「表 / 图表」占比；拖两图之间那条横线=改「分时 / 日K」占比；双击=回默认（66/34、1:1）").
+			Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
+
+		ui.SplitVerticalPercent(splitSignal(&u.m.chartPct, chartPctMin, chartPctMax),
+			func() { u.drawMinute() },
+			func() { u.drawKline() },
+		).Reset(chartSplitDefault).Style(style.Grow(1), style.MinHeight(0))
 	})
 }
 

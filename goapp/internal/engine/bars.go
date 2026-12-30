@@ -157,6 +157,16 @@ type TDXSource struct {
 	C  *tdx.Client
 }
 
+// ReplaceClient 与图表、扫描共用同一把会话锁，切换时不打断在途请求。
+func (s *TDXSource) ReplaceClient(c *tdx.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.C != nil && s.C != c {
+		_ = s.C.Close()
+	}
+	s.C = c
+}
+
 func NewTDXSource(c *tdx.Client) *TDXSource { return &TDXSource{C: c} }
 
 // Close 关掉这条会话（并行扫全市场池时，每个分片各拨一条，扫完就关）。
@@ -168,6 +178,13 @@ func (s *TDXSource) Close() error {
 		return nil
 	}
 	return s.C.Close()
+}
+
+// 名称表换日重载与行情和图表共用同一条连接。
+func (s *TDXSource) SecurityNames(market, pages, limit int) map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.C.SecurityNames(market, pages, limit)
 }
 
 func (s *TDXSource) Bars(market int, code string, category, start, count int) ([]tdx.Bar, error) {
@@ -583,6 +600,8 @@ func absorbPool(code string, mkt int, bars []Bar, dates []string,
 // TradeCalendar 交易日历：上证指数(000001/沪/指数口径)的日线日期，升序 int。
 // 对应 zt_monitor.trade_calendar + Monitor.calendar。
 func (m *Engine) TradeCalendar(force bool, count int) []int {
+	m.calMu.Lock()
+	defer m.calMu.Unlock()
 	if len(m.Cal) == 0 || force {
 		m.Cal = nil
 		if m.Src != nil {
@@ -626,14 +645,15 @@ func (m *Engine) PrevTradeDay(date string) string {
 // 只看已经在内存里的那份日历（boot 时已取，见 engine_source.boot），**不在这打网络**：
 // 调用点在盯盘循环与后台 goroutine 里，判死失败退回原路径就行，不值得为它加一次往返。
 func (m *Engine) knownNonTradeDay(d int) bool {
-	if d <= 0 || len(m.Cal) == 0 {
+	cal := m.CachedCalendar()
+	if d <= 0 || len(cal) == 0 {
 		return false
 	}
-	lo, hi := m.Cal[0], m.Cal[len(m.Cal)-1]
+	lo, hi := cal[0], cal[len(cal)-1]
 	if d < lo || d > hi {
 		return false
 	}
-	for _, c := range m.Cal {
+	for _, c := range cal {
 		if c == d {
 			return false
 		}
@@ -650,4 +670,11 @@ func (m *Engine) note(format string, a ...any) {
 		return
 	}
 	m.Note(fmt.Sprintf(format, a...))
+}
+
+// CachedCalendar 返回当前只读日历。刷新会分配新切片，不修改旧的底层数组。
+func (m *Engine) CachedCalendar() []int {
+	m.calMu.Lock()
+	defer m.calMu.Unlock()
+	return m.Cal
 }

@@ -2,7 +2,7 @@
 # package.ps1 —— 打**二进制**分发包：Windows x86_64 与 macOS（arm64 + x86_64）
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\package.ps1
-#   可选：-GoRoot C:\go127\go  -OutDir dist  -Stamp 20261201  -Version 0.11  -SkipWails  -WindowsArm64
+#   可选：-GoRoot C:\go127\go  -OutDir dist  -Stamp 20261201  -Version 0.12.0-beta.1  -SkipWails  -WindowsArm64
 #
 # 三条硬规矩（跟 scripts\build.ps1 一致）：
 #   1. 必须 -tags production，否则编出来的东西判定口径不对；
@@ -15,7 +15,7 @@ param(
   [string]$GoRoot = 'C:\go127\go',
   [string]$OutDir = 'dist',
   [string]$Stamp  = (Get-Date -Format 'yyyyMMdd'),
-  [string]$Version = '0.11',
+  [string]$Version = '0.12.0-beta.1',
   [switch]$SkipWails,
   [switch]$WindowsArm64
 )
@@ -32,7 +32,11 @@ Set-Location $src
 
 function Build([string]$goos, [string]$goarch, [string]$out, [string]$tags, [string]$ldflags) {
   $env:GOOS = $goos; $env:GOARCH = $goarch
-  $args = @('build', '-tags', $tags)
+  if ($tags -eq 'production') {
+    $tags = 'production mygo_noinspector'
+    $ldflags += ' -X github.com/egoist/mygo.production=1'
+  }
+  $args = @('build', '-trimpath', '-tags', $tags)
   # 版本号编译期注入 main.version：源码直接 go build 得到 "dev"，分发包必须是发布号，
   # 否则用户在 Mac 上跑 --version 只会看到 "dev"，出问题对不上是哪一版。
   $ld = (@($ldflags, "-X main.version=$Version") | Where-Object { $_ }) -join ' '
@@ -86,7 +90,9 @@ $cmd = @"
 cd /d "%~dp0"
 start "" "bin\ztgui-gui.exe" %*
 "@
-[IO.File]::WriteAllText((Join-Path $winDir 'run.cmd'), ($cmd -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
+$launcher = Join-Path $winDir 'run.cmd'
+[IO.File]::WriteAllText($launcher, ($cmd -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding $false))
+if ($WindowsArm64) { Copy-Item $launcher (Join-Path $stage 'ztgui-windows-arm64\run.cmd') }
 
 $sh = @(
   '#!/bin/sh',
@@ -128,7 +134,7 @@ $lines = New-Object Collections.Generic.List[string]
 $lines.Add("ztgui（Go 版）二进制分发包  版本 v$Version")
 $lines.Add("构建时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')")
 $lines.Add("Go 工具链：$(go version)")
-$lines.Add("编译标签：CGO_ENABLED=0  GOFLAGS=-mod=vendor  tags=production" + $(if ($SkipWails) { '' } else { '（回滚口 tags=wailsui production）' }))
+$lines.Add("编译标签：CGO_ENABLED=0  GOFLAGS=-mod=vendor  tags=production mygo_noinspector" + $(if ($SkipWails) { '' } else { '（回滚口 tags=wailsui production）' }))
 # 这一句以前写死「非 git 仓库，没有提交号」——发 v0.1 之后仓库就是 git 仓库了，再写就是谎话。
 # 现在读真号：短 SHA + 指到这个提交上的标签（如果有）+ 工作区是否干净。
 # 现场坑：发布包是**先打 tag 再打包**的，所以标签在、工作区干净这两条同时成立才说明
@@ -139,7 +145,7 @@ if (-not $gitExe) {
     if ($cand -and (Test-Path $cand)) { $gitExe = $cand; break }
   }
 }
-$srcLine = "源码：$src"
+$srcLine = "源码：https://github.com/wyyjbg/ztgui-go"
 if ($gitExe) {
   $sha = ((& $gitExe -C $repo rev-parse --short HEAD 2>$null) | Out-String).Trim()
   if ($sha) {
@@ -160,7 +166,12 @@ $lines.Add("== 每个文件 ==")
 foreach ($f in Get-ChildItem -Recurse -File $stage | Sort-Object FullName) {
   $rel = $f.FullName.Substring($stage.Length + 1)
   $how = ''
-  if ($f.Extension -eq '.exe') { $how = "PE $(PeArch $f.FullName)" }
+  if ($f.Extension -eq '.exe') {
+    $how = "PE $(PeArch $f.FullName)"
+    $arch = if ($rel -match 'windows-arm64') { 'arm64' } else { 'x86_64' }
+    $subsystem = if ($f.Name -eq 'ztgui.exe') { 3 } else { 2 }
+    if ($how -notlike "PE $arch subsystem=$subsystem*") { throw "Windows 架构或子系统错误 $rel $how" }
+  }
   elseif ($rel -match 'bin[\\/]ztgui-') {
     $m = MachoArch $f.FullName
     if ($m.magic -notin @('cffaedfe', 'cefaedfe')) { throw "不是 Mach-O：$rel 头=$($m.magic)（交叉编译没成）" }
@@ -177,10 +188,18 @@ $lines.Add("== go version -m（读回模块与标签，防伪证）==")
 foreach ($pair in @(@{p=(Join-Path $winDir 'bin\ztgui.exe'); t='windows/amd64'}, @{p=(Join-Path $macDir 'bin\ztgui-arm64'); t='darwin/arm64'})) {
   $mod = go version -m $pair.p 2>$null | Out-String
   $tagline = ($mod -split "`n" | Where-Object { $_ -match 'mod=|tags=' } | Select-Object -First 2) -join ' '
+  if ($tagline -notmatch 'mygo_noinspector' -or $tagline -notmatch 'production') { throw "正式构建标签缺失 $tagline" }
+  $mygo = ($mod -split "`n" | Where-Object { $_ -match 'dep\s+github.com/egoist/mygo\s+v1\.0\.' } | Select-Object -First 1)
+  if (-not $mygo) { throw "包内未检测到 MyGo 1.0 模块 $($pair.p)" }
   $lines.Add("$($pair.t): $tagline")
+  $lines.Add($mygo.Trim())
 }
 [IO.File]::WriteAllText((Join-Path $winDir 'VERSION.txt'), ($lines -join "`r`n"), (New-Object Text.UTF8Encoding $true))
 [IO.File]::WriteAllText((Join-Path $macDir 'VERSION.txt'), ($lines -join "`n"), (New-Object Text.UTF8Encoding $false))
+
+if ($WindowsArm64) {
+  Copy-Item (Join-Path $winDir 'VERSION.txt') (Join-Path $stage 'ztgui-windows-arm64\VERSION.txt')
+}
 
 # ---- 校验清单（每个子目录一份） ----
 foreach ($d in Get-ChildItem -Directory $stage) {
@@ -239,7 +258,19 @@ foreach ($d in Get-ChildItem -Directory $stage) {
   $bad = @($names | Where-Object { $_ -match '\\' })
   if ($bad.Count -gt 0) { throw "zip 条目名里有反斜杠（Mac 上解不开）：$zip -> $($bad -join ', ')" }
   $bins = @($names | Where-Object { $_ -match '^(bin/ztgui|run\.)' })
-  if ($bins.Count -lt 3) { throw "zip 里二进制不全：$zip -> $($bins -join ', ')" }
+  $required = @('使用说明.txt', 'VERSION.txt', 'SHA256SUMS.txt')
+  if ($isMac) {
+    $required += @('run.command', 'bin/ztgui-arm64', 'bin/ztgui-x86_64')
+  } else {
+    $required += @('run.cmd', 'bin/ztgui-gui.exe')
+    if ($d.Name -eq 'ztgui-windows-x86_64') {
+      $required += 'bin/ztgui.exe'
+      if (-not $SkipWails) { $required += 'bin/ztgui-gui-wails.exe' }
+    }
+  }
+  foreach ($item in $required) {
+    if ($item -notin $names) { throw "zip 缺少文件 $item ($zip)" }
+  }
   if ($isMac) {
     foreach ($b in $bins) {
       if (($modes[$b] -band 0x49) -ne 0x49) { throw "Mac 包里 $b 没有执行位（解出来跑不了）：mode=0o$([Convert]::ToString($modes[$b],8))" }

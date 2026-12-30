@@ -90,6 +90,9 @@ func (m *Model) setTab(i int) bool {
 	// 换 UI 期间最常见的一类「明明切了页怎么还是空」就是这里翻错了，所以每次翻都记一行。
 	log.Printf("界面：页签 %s → %s（下标 %d）", orDash(m.tabsOn[m.tab]), m.tabsOn[i], i)
 	m.tab = i
+	m.syncChartTarget()
+	m.active.Set(i)
+	m.changed.footer.Notify()
 	// 周期/热度/走势这三块是「页签专属 + TTL」，切页时把闸门踢一脚，别等下一拍。
 	return true
 }
@@ -121,7 +124,26 @@ func (m *Model) setFilter(s string) {
 		m.grid.Filter = present.RowFilter(s, "code", "name", "concept_blocks", "style_blocks",
 			"concept_blocks_full", "style_blocks_full")
 	}
-	m.grid.Resort()
+	m.rebuildRows()
+}
+
+func (m *Model) rebuildRows() {
+	m.grid.SetAll(m.raw)
+	if m.grid.Selected() == nil {
+		m.grid.Select("")
+		m.sideInfo = ""
+		m.autoSelectFirst()
+	}
+	m.syncList("row")
+	m.syncChartTarget()
+}
+
+// 选择绑定业务主键。重排或过滤不依赖旧的行号。
+func (m *Model) syncList(table string) {
+	st, g := m.listOf(table), m.gridOf(table)
+	st.selected.Set(g.SelKey())
+	st.rows.Notify()
+	m.changed.detail.Notify()
 }
 
 // setSort 把 MyGo 表头点击的排序意图落到 Grid。
@@ -139,6 +161,8 @@ func (m *Model) setSort(table, colKey string, descending bool) {
 	}
 	g.SortKey, g.SortAsc = colKey, !descending
 	g.Resort()
+	m.syncList(table)
+	m.changed.footer.Notify()
 }
 
 // autoSelectFirst 首轮数据一到就自动选中第一行（旧口 app.js:521-526 的 maybeAutoSelect：
@@ -188,9 +212,9 @@ func (m *Model) autoSelectFirst() {
 		return
 	}
 	m.grid.Select(key)
+	m.selectPref = ""
 	m.sideInfo = present.SideInfoStock(row)
-	m.needCharts = true
-	m.selKey = ""
+	m.syncChartTarget()
 }
 
 // selectRow 选中当前页那张表的一行（点表行 / 键盘上下 / 热度表双击跳转都会走到这）。
@@ -206,10 +230,15 @@ func (m *Model) selectRow(key string) {
 		return
 	}
 	g.Select(key)
+	if table == "row" {
+		m.selectPref = ""
+	}
+	m.listOf(table).selected.Set(key)
+	defer m.changed.detail.Notify()
+	defer m.changed.footer.Notify()
 	m.sideInfo = ""
 	// 选中变了 → 两张图必须重取（不然切了行还看着上一只的曲线，gate 也拦着不让取）。
-	m.needCharts = true
-	m.selKey = ""
+	m.syncChartTarget()
 	if row := g.Selected(); row != nil {
 		switch api.ViewSideKind(table) {
 		case "stock":
@@ -237,7 +266,7 @@ func (m *Model) sideInfoNow() string {
 	}
 	row := g.Selected()
 	if row == nil {
-		return m.sideInfo
+		return ""
 	}
 	switch kind {
 	case "stock":
@@ -381,7 +410,9 @@ func (m *Model) gridOf(table string) *present.Grid {
 //
 // 所以：**算计划（UI 线程）→ 取数（worker）→ 落地（UI 线程）**。
 type roundPlan struct {
-	promo bool // 晋级率摘要 + 曲线（promoTTL=2 秒一档；只读引擎发布好的快照，不联网）
+	previewAvg         bool
+	chartSeq, trendSeq uint64
+	promo              bool // 晋级率摘要 + 曲线（promoTTL=2 秒一档；只读引擎发布好的快照，不联网）
 
 	tab       string
 	cycle     bool
@@ -416,7 +447,8 @@ type roundPlan struct {
 // buildPlan 只读 Model、只改 Model 自己的闸门/计数（必须在 UI 线程调）。
 // 不做任何取数：那是 worker 的事（规矩②）。
 func (m *Model) buildPlan(now time.Time) roundPlan {
-	var p roundPlan
+	m.syncChartTarget()
+	p := roundPlan{previewAvg: m.cycle == nil, trendSeq: m.trendSeq, chartSeq: m.chartSeq}
 	// 晋级率摘要+曲线：绑定只读引擎每轮发布好的快照（不联网、不打站点），所以这档闸门
 	// 只管界面多久看一眼。**必须比 m.promoAt，不能比 m.lastFetch**：lastFetch 每一拍都会
 	// 被行/状态落地刷新一遍（shell.go 落地段末尾），取数泵默认 1 秒一拍 ⇒ `now-lastFetch`
@@ -474,10 +506,13 @@ func (m *Model) buildPlan(now time.Time) roundPlan {
 
 	// 右侧两张图（只有 sideVisible 的那两页有）：**选中变了必须 force**，
 	// 否则切到别的票还看着上一只的曲线。TTL 用 present.ChartGate（与旧口同一处）。
+	if m.chartPending && !m.needCharts {
+		return p
+	}
 	force := m.needCharts
 	m.needCharts = false // 一拍内有效：不消费就会一直 force，变成每拍全量重取
 	// 「为什么没有日K」这句话每拍重算：只有下面走势页那一种「这行压根没有指数代码」会填回去。
-	m.chartSkip = ""
+
 	switch p.tab {
 	case tabRow:
 		row := m.grid.Selected()

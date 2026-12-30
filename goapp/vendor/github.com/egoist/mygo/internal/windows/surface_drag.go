@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
-	"image/png"
 	"slices"
 	"strings"
 	"syscall"
@@ -19,6 +18,8 @@ import (
 
 const (
 	tymedStream        = 4
+	tymedGDI           = 16
+	cbmInit            = 4
 	dataEnumFormatEtc  = 8
 	dataSetData        = 7
 	dvFormatEtc        = 0x80040064
@@ -46,6 +47,9 @@ var (
 	formatEnums          = map[uintptr]*formatEnum{}
 )
 
+// CF_UNICODETEXT uses CRLF line endings. Match CRLF before a lone CR or LF.
+var unicodeTextLineEndings = strings.NewReplacer("\r\n", "\r\n", "\r", "\r\n", "\n", "\r\n")
+
 type dragDataObject struct {
 	vtbl      *[12]uintptr
 	refs      int32
@@ -56,11 +60,16 @@ type dragDataObject struct {
 	clipboard bool
 	concealed bool
 	onRelease func()
+	// Promised files set fileData, which renders the contents format. A
+	// nil medium only asks whether it could, for QueryGetData.
+	contents formatEtc
+	fileData func(formatEtc, *stgMedium) uintptr
 }
 type oleDragSource struct {
 	vtbl     *[5]uintptr
 	refs     int32
 	canceled bool
+	dropped  bool // QueryContinueDrag accepted the button release
 	escaped  bool // Escape or CancelDataDrag ended the drag
 }
 type formatEnum struct {
@@ -104,6 +113,12 @@ func initDataSource() {
 			d := dragObjects[this]
 			f := *(*formatEtc)(native(format))
 			*(*stgMedium)(native(medium)) = stgMedium{}
+			if d.fileData != nil && f.Format == d.contents.Format {
+				return d.fileData(f, (*stgMedium)(native(medium)))
+			}
+			if f.Format == cfBitmap && d.providers[cfBitmap] != nil {
+				return d.renderBitmap(f, (*stgMedium)(native(medium)))
+			}
 			if !validDataFormat(f) {
 				return dvFormatEtc
 			}
@@ -153,6 +168,15 @@ func initDataSource() {
 		syscall.NewCallback(func(this, format uintptr) uintptr {
 			d := dragObjects[this]
 			f := *(*formatEtc)(native(format))
+			if d.fileData != nil && f.Format == d.contents.Format {
+				return d.fileData(f, nil)
+			}
+			if f.Format == cfBitmap && d.providers[cfBitmap] != nil {
+				if bitmapFormat(f) {
+					return sOK
+				}
+				return dvFormatEtc
+			}
 			if validDataFormat(f) && (d.providers[f.Format] != nil || (f.Tymed&tymedHGlobal != 0 && d.extra[f.Format].Handle != 0)) {
 				return sOK
 			}
@@ -193,10 +217,15 @@ func initDataSource() {
 			var formats []formatEtc
 			for _, f := range dragObjects[this].formats {
 				format := nativeFormat(f)
-				if dragObjects[this].providers[f] != nil {
+				if provider := dragObjects[this].providers[f]; provider != nil && f == cfBitmap {
+					format.Tymed = tymedGDI
+				} else if provider != nil {
 					format.Tymed |= tymedStream
 				}
 				formats = append(formats, format)
+			}
+			if d := dragObjects[this]; d.fileData != nil {
+				formats = append(formats, d.contents)
 			}
 			*(*uintptr)(native(out)) = newFormatEnum(formats, 0)
 			return sOK
@@ -221,6 +250,7 @@ func initDataSource() {
 				return dragDropCancel
 			}
 			if keys&1 == 0 {
+				dragSources[this].dropped = true
 				return dragDropDrop
 			}
 			return sOK
@@ -281,6 +311,40 @@ func nativeFormat(f uint16) formatEtc {
 func validDataFormat(f formatEtc) bool {
 	return f.Aspect == dvaspectContent && f.Index == -1 && f.Tymed&(tymedHGlobal|tymedStream) != 0
 }
+
+// bitmapFormat reports whether f asks for CF_BITMAP the one way it comes:
+// as a GDI bitmap, not in memory.
+func bitmapFormat(f formatEtc) bool {
+	return f.Format == cfBitmap && f.Aspect == dvaspectContent && f.Index == -1 && f.Tymed&tymedGDI != 0
+}
+
+// renderBitmap makes CF_BITMAP, a device-dependent bitmap, of the
+// BITMAPINFOHEADER bitmap its provider returns.
+func (d *dragDataObject) renderBitmap(f formatEtc, medium *stgMedium) uintptr {
+	if !bitmapFormat(f) {
+		return dvFormatEtc
+	}
+	dib, err := d.providers[cfBitmap]()
+	if err != nil {
+		d.err = err
+		return eFail
+	}
+	if len(dib) <= dibHeaderSize {
+		return eFail
+	}
+	dc, _, _ := procGetDC.Call(0)
+	if dc == 0 {
+		return eFail
+	}
+	defer procReleaseDC.Call(0, dc)
+	header := uintptr(unsafe.Pointer(&dib[0]))
+	bmp, _, _ := procCreateDIBitmap.Call(dc, header, cbmInit, uintptr(unsafe.Pointer(&dib[dibHeaderSize])), header, 0)
+	if bmp == 0 {
+		return eFail
+	}
+	*medium = stgMedium{Tymed: tymedGDI, Handle: bmp}
+	return sOK
+}
 func dataGlobal(b []byte) uintptr {
 	h, _, _ := procGlobalAlloc.Call(gmemMoveable|0x40, uintptr(max(len(b), 1)))
 	if h == 0 {
@@ -318,7 +382,6 @@ func setTransferProviders(d *dragDataObject, data transfer.Data, session string)
 		d.providers[f] = provider
 	}
 	for _, f := range data.Formats() {
-		f := f
 		add(uint16(registerClipboardFormat(string(f))), func() ([]byte, error) { return data.Read(f) })
 		if d.clipboard {
 			// HGLOBAL allocations can include padding after OleFlushClipboard.
@@ -336,23 +399,35 @@ func setTransferProviders(d *dragDataObject, data transfer.Data, session string)
 		}
 		switch f {
 		case transfer.Text:
-			add(cfUnicodeText, func() ([]byte, error) { b, err := data.Read(transfer.Text); return utf16Bytes(string(b)), err })
+			add(cfUnicodeText, func() ([]byte, error) {
+				b, err := data.Read(transfer.Text)
+				if err != nil {
+					return nil, err
+				}
+				return utf16Bytes(unicodeTextLineEndings.Replace(string(b))), nil
+			})
 		case transfer.HTML:
 			add(uint16(cfHTML), func() ([]byte, error) { b, err := data.Read(transfer.HTML); return htmlData(string(b)), err })
 		case transfer.PNG:
 			add(uint16(cfPNG), func() ([]byte, error) { return data.Read(transfer.PNG) })
 			if d.clipboard {
-				add(cfDIB, func() ([]byte, error) {
-					b, err := data.Read(transfer.PNG)
-					if err != nil {
-						return nil, err
+				// For apps that paste bitmaps: CF_DIBV5 with the image's
+				// alpha first, then CF_DIB and CF_BITMAP, which have none,
+				// on white. Without a CF_BITMAP of its own, Windows would
+				// make one from CF_DIBV5 and show transparent pixels black.
+				decoded := &decodedPNG{read: func() ([]byte, error) { return data.Read(transfer.PNG) }}
+				bitmap := func(encode func(*image.NRGBA) []byte) func() ([]byte, error) {
+					return func() ([]byte, error) {
+						img, err := decoded.image()
+						if err != nil {
+							return nil, err
+						}
+						return encode(img), nil
 					}
-					img, err := png.Decode(bytes.NewReader(b))
-					if err != nil {
-						return nil, err
-					}
-					return imageToDIB(img), nil
-				})
+				}
+				add(cfDIBV5, bitmap(imageToDIBV5))
+				add(cfDIB, bitmap(imageToDIB))
+				add(cfBitmap, bitmap(imageToDIB))
 			}
 		case transfer.URIList:
 			add(uint16(registerClipboardFormat("UniformResourceLocatorW")), func() ([]byte, error) {
@@ -389,12 +464,14 @@ func setTransferProviders(d *dragDataObject, data transfer.Data, session string)
 func (s *surface) SetDropFormats([]transfer.Format) {} // OLE enumerates the offered IDataObject.
 func (s *surface) StartDataDrag(r platform.DragRequest) {
 	dropOnce.Do(initDropTarget)
-	data := newDragData(r)
-	source := &oleDragSource{vtbl: &dragSourceVtbl, refs: 1}
+	s.runDataDrag(r, newDragData(r), &oleDragSource{})
+}
+
+func (s *surface) runDataDrag(r platform.DragRequest, data uintptr, source *oleDragSource) {
+	source.vtbl, source.refs = &dragSourceVtbl, 1
 	p := uintptr(unsafe.Pointer(source))
 	dragSources[p] = source
 	s.dragSource = source
-	defer func() { s.dragSource = nil; release(p); release(data) }()
 	if len(r.Preview) > 0 {
 		s.dragImage(r, data)
 	}
@@ -405,6 +482,7 @@ func (s *surface) StartDataDrag(r platform.DragRequest) {
 	end := screen{}.CursorPoint()
 	result := transfer.Result{Operation: transfer.Operation(effect) & (transfer.Copy | transfer.Move), Point: image.Point{X: end.X, Y: end.Y}}
 	if hr != dragDropDrop {
+		source.dropped = false
 		result.Operation = transfer.None
 		result.Canceled = hr == dragDropCancel || hr == sOK
 		result.Escaped = result.Canceled && source.escaped
@@ -415,6 +493,12 @@ func (s *surface) StartDataDrag(r platform.DragRequest) {
 	if err := dragObjects[data].err; err != nil {
 		result.Operation, result.Canceled, result.Escaped, result.Err = transfer.None, false, false, err
 	}
+	// Done can start another drag in a nested event loop.
+	if s.dragSource == source {
+		s.dragSource = nil
+	}
+	release(p)
+	release(data)
 	r.Done(result)
 }
 func (s *surface) CancelDataDrag() {
@@ -447,8 +531,8 @@ func (s *surface) dragImage(r platform.DragRequest, data uintptr) {
 	}
 	defer procDeleteObject.Call(bmp)
 	pix := unsafe.Slice((*byte)(native(bits)), w*h*4)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			i := (min(int(float64(y)/scale), r.Height-1)*r.Width + min(int(float64(x)/scale), r.Width-1)) * 4
 			copy(pix[(y*w+x)*4:][:4], r.Preview[i:i+4])
 		}
@@ -532,7 +616,7 @@ func oleFormat(f uint16) transfer.Format {
 		return transfer.FileList
 	case uint16(cfHTML):
 		return transfer.HTML
-	case uint16(cfPNG):
+	case uint16(cfPNG), cfDIBV5, cfDIB:
 		return transfer.PNG
 	}
 	name := oleRegisteredFormatName(f)
@@ -562,6 +646,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 	} else if keys&4 != 0 {
 		d.Offer.Suggested = transfer.Move
 	}
+	inProcess := dragObjects[data] != nil
 	formats := map[transfer.Format]uint16{}
 	add := func(f uint16) {
 		canonical := oleFormat(f)
@@ -569,6 +654,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 			return
 		}
 		if canonical == platform.DragSessionFormat {
+			inProcess = true
 			if b, err := oleDataBytes(data, f); err == nil {
 				d.Session = strings.TrimRight(string(b), "\x00")
 			}
@@ -577,7 +663,10 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 		if !slices.Contains(d.Offer.Formats, canonical) {
 			d.Offer.Formats = append(d.Offer.Formats, canonical)
 		}
-		formats[canonical] = f
+		if canonical != transfer.PNG || formats[canonical] == 0 || f == uint16(cfPNG) ||
+			(f == cfDIBV5 && formats[canonical] == cfDIB) {
+			formats[canonical] = f
+		}
 		if canonical == transfer.FileList {
 			d.HasFiles = true
 			formats[transfer.URIList] = f
@@ -589,7 +678,7 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 	var enum uintptr
 	if comCall(data, dataEnumFormatEtc, 1, uintptr(unsafe.Pointer(&enum))) == sOK && enum != 0 {
 		defer release(enum)
-		for n := 0; n < 1024; n++ {
+		for range 1024 {
 			var f formatEtc
 			if comCall(enum, 3, 1, uintptr(unsafe.Pointer(&f)), 0) != sOK {
 				break
@@ -603,10 +692,15 @@ func oleOffer(data uintptr, allowed uint32, keys uintptr) (*platform.DataDragEve
 		}
 	}
 	// Some sources do not enumerate. Query common formats too.
-	for _, f := range []uint16{cfUnicodeText, cfHDrop, uint16(cfHTML), uint16(cfPNG), uint16(registerClipboardFormat("UniformResourceLocatorW")), uint16(registerClipboardFormat(string(platform.DragSessionFormat)))} {
+	for _, f := range []uint16{cfUnicodeText, cfHDrop, uint16(cfHTML), uint16(cfPNG), cfDIBV5, cfDIB, uint16(registerClipboardFormat("UniformResourceLocatorW")), uint16(registerClipboardFormat(string(platform.DragSessionFormat)))} {
 		format := nativeFormat(f)
 		if comCall(data, dataQueryGetData, uintptr(unsafe.Pointer(&format))) == sOK {
 			add(f)
+		}
+	}
+	if d.HasFiles && !inProcess {
+		if paths := droppedPaths(data); len(paths) > 0 {
+			d.Offer.Files = paths
 		}
 	}
 	return d, formats

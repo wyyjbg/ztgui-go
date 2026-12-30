@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dingpan/internal/tdx"
@@ -167,6 +168,8 @@ type Engine struct {
 	poolTS      map[string]float64
 	poolMeta    map[string]PoolMeta
 	poolLoading bool
+	poolStop    atomic.Bool
+	poolWorkers sync.WaitGroup
 	// poolMu：**池这几张 map 是全引擎唯一被两个 goroutine 碰的裸 map**。
 	// `PoolBars(Wait=false)` 把全市场扫描丢到后台 goroutine，扫完那一遍要写
 	// `poolCache/poolTS/poolMeta`；而盯盘循环每轮都在 `fresh()` 里读它们
@@ -240,6 +243,7 @@ type Engine struct {
 	bf7709Empty bool
 	bfHTTPFail  int
 
+	calMu sync.Mutex
 	Cal   []int
 	Names NameMap
 
@@ -602,6 +606,11 @@ func (m *Engine) RoundQuote(q *Quote, mkt int, live bool, emIndustry string) *Ro
 		return nil
 	}
 	before, had := m.State[q.Code]
+	// UpdateFromQuote 原地写行，跃迁判定需要更新前的值。
+	var prevStatus, prevSeal string
+	if had {
+		prevStatus, prevSeal = before.Status, before.FirstSeal
+	}
 	row := m.UpdateFromQuote(q, mkt, live)
 	// em_industry 的口径：Python 这一列填的是**东财涨停池的 hybk**（行业短名，如「电视广播」），
 	// 而 clist 钩子给的是 f100 全称（「电视广播Ⅱ」）——两个都是东财字段但不等价（实测 47 只里 13 只不同）。
@@ -613,9 +622,9 @@ func (m *Engine) RoundQuote(q *Quote, mkt int, live bool, emIndustry string) *Ro
 	if !had && row.Status == "sealed" {
 		m.emit(orDash(q.Qtime), q.Code, q.Name, "首次封板", q.Price, row.SealAmount,
 			"首封时间来源 "+row.FirstSealSrc)
-	} else if had && before.Status != "sealed" && row.Status == "sealed" {
+	} else if had && prevStatus != "sealed" && row.Status == "sealed" {
 		kind := "回封"
-		if row.FirstSeal == "" || row.FirstSeal == "-" || before.FirstSeal == "" || before.FirstSeal == "-" {
+		if row.FirstSeal == "" || row.FirstSeal == "-" || isDash(prevSeal) {
 			kind = "首次封板"
 		}
 		m.emit(orDash(q.Qtime), q.Code, q.Name, kind, q.Price, row.SealAmount, "")
@@ -1561,6 +1570,17 @@ func (m *Engine) MinutesForAt(code string, mkt int, o MinutesOpts) ([]tdx.Minute
 	return m.minutesAt(code, mkt, o)
 }
 
+// ChartMinutes 对齐盯盘目标日，并区分网络失败与正常空响应。
+// 无日期的界面请求也要遵守 --date 和休市回退后的交易日。
+func (m *Engine) ChartMinutes(code string, mkt, date int) ([]tdx.MinutePoint, string, int, bool) {
+	if date == 0 {
+		date = m.dateInt()
+	}
+	pts, src, used := m.MinutesForAt(code, mkt, MinutesOpts{Date: date, UseSrc: true})
+	rec := m.minMem[minKey{date, code, mkt}]
+	return pts, src, used, len(pts) == 0 && !rec.noData
+}
+
 func (m *Engine) minutesAt(code string, mkt int, o MinutesOpts) ([]tdx.MinutePoint, string, int) {
 	d := o.Date
 	if d == 0 {
@@ -1573,6 +1593,10 @@ func (m *Engine) minutesAt(code string, mkt int, o MinutesOpts) ([]tdx.MinutePoi
 			ttl := m.minuteTTLSec(itoa(d))
 			if o.TTL != nil {
 				ttl = *o.TTL
+			}
+			// 今天开盘前临时显示的上一交易日不能占用今天的永久缓存。
+			if rec.day != d && d == m.todayInt() && !m.knownNonTradeDay(d) {
+				ttl = min(ttl, 120)
 			}
 			if len(rec.pts) == 0 {
 				if rec.noData && rec.ttl > 0 {
@@ -1601,12 +1625,17 @@ func (m *Engine) minutesAt(code string, mkt int, o MinutesOpts) ([]tdx.MinutePoi
 		pts, src, failed = m.minuteSeries(code, mkt, d, o.UseSrc, o.AllowHTTP)
 	}
 	used := d
-	if len(pts) == 0 && o.WalkBack && o.UseSrc && m.Src != nil {
+	if !failed && len(pts) == 0 && o.WalkBack && o.UseSrc && m.Src != nil {
 		for _, back := range m.recentTradeDays(d, 4) {
 			if back == d {
 				continue
 			}
-			if p2, s2, _ := m.minuteSeries(code, mkt, back, true, false); len(p2) > 0 {
+			p2, s2, backFailed := m.minuteSeries(code, mkt, back, true, false)
+			if backFailed {
+				failed = true
+				break
+			}
+			if len(p2) > 0 {
 				pts, src, used = p2, s2, back
 				break
 			}
@@ -1640,10 +1669,7 @@ func (m *Engine) minuteEmptyTTL(d int, dead bool) float64 {
 // 日历没取过时先取一次（上证指数日K，几十毫秒）——否则启动初期回退没有候选日，
 // 分时就会白屏（实测：21:59 那次 pts=0）。
 func (m *Engine) recentTradeDays(d, n int) []int {
-	if len(m.Cal) == 0 {
-		m.TradeCalendar(true, 0)
-	}
-	cal := m.Cal
+	cal := m.TradeCalendar(false, 0)
 	out := make([]int, 0, n)
 	for i := len(cal) - 1; i >= 0 && len(out) < n; i-- {
 		if cal[i] <= d {
@@ -1922,8 +1948,8 @@ func (m *Engine) FillLianban(rows []*Row, quotes map[string]*Quote) []*Row {
 		}
 		done++
 	}
-	if m.PoolSrc == "" && done > 0 {
-		m.PoolSrc = "7709日线"
+	if done > 0 {
+		m.setPoolSource("7709日线", false)
 	}
 	_ = sus
 	return rows
@@ -1974,6 +2000,14 @@ func (m *Engine) PoolBars(q PoolQuery) map[string]map[string]*LianbanInfo {
 			}
 		}
 		if len(must) > 0 {
+			m.poolMu.Lock()
+			if m.poolStop.Load() {
+				m.poolMu.Unlock()
+				return out
+			}
+			m.poolWorkers.Add(1)
+			m.poolMu.Unlock()
+			defer m.poolWorkers.Done()
 			got := m.runPoolSafe(must, q) // **锁外**：这一条要几分钟，抱着锁会把盯盘循环钉死
 			for k, v := range got {
 				out[k] = v
@@ -2007,15 +2041,17 @@ func (m *Engine) kickPool(dates []string, q PoolQuery) {
 		return
 	}
 	m.poolMu.Lock()
-	start := !m.poolLoading
+	start := !m.poolLoading && !m.poolStop.Load()
 	if start {
 		m.poolLoading = true
+		m.poolWorkers.Add(1)
 	}
 	m.poolMu.Unlock()
 	if !start {
 		return
 	}
 	go func() {
+		defer m.poolWorkers.Done()
 		m.runPoolSafe(dates, q)
 		m.poolMu.Lock()
 		m.poolLoading = false
@@ -2175,7 +2211,7 @@ func (m *Engine) runPool(dates []string, q PoolQuery) map[string]map[string]*Lia
 		}
 	}
 	if any {
-		m.PoolSrc = "7709日线"
+		m.setPoolSource("7709日线", true)
 		m.savePoolCache()
 	}
 	return m.poolSnapshot(dates)
@@ -2373,4 +2409,29 @@ func (m *Engine) NeedStaticCodes(pairs []CodeMkt) []CodeMkt {
 		}
 	}
 	return out
+}
+
+// CachedBars 仅由扫描方在发布快照时读取。BarsFor 更新时替换切片，旧切片只读。
+func (m *Engine) CachedBars(code string) []Bar { return m.barsMem[barKey{m.Opts.Date, code}] }
+
+// CancelPool 允许在下一只股票前退出，已完成的进度仍由 scanPool 保存。
+func (m *Engine) CancelPool() {
+	m.poolMu.Lock()
+	m.poolStop.Store(true)
+	m.poolMu.Unlock()
+}
+func (m *Engine) ResumePool() { m.poolStop.Store(false) }
+func (m *Engine) WaitPool()   { m.poolWorkers.Wait() }
+
+func (m *Engine) setPoolSource(src string, overwrite bool) {
+	m.poolMu.Lock()
+	defer m.poolMu.Unlock()
+	if overwrite || m.PoolSrc == "" {
+		m.PoolSrc = src
+	}
+}
+func (m *Engine) poolSource() string {
+	m.poolMu.Lock()
+	defer m.poolMu.Unlock()
+	return m.PoolSrc
 }

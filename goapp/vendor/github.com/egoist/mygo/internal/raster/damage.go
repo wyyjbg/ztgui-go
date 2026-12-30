@@ -23,11 +23,17 @@ type Renderer struct {
 	// canvas is allocated only when a canvas needs drawing in memory,
 	// reused between its redraws, and dropped with the frame by Release.
 	canvas *canvasScratch
+
+	// Snap places images and glyphs a transform moves by a fraction of a pixel
+	// at the nearest whole pixel (scene.TranslationFolder.Snap): a
+	// window's renderer, not one whose pixels must be the GPU's.
+	Snap bool
 }
 
 // Render draws s, and returns the rectangles of Image it changed. s may
 // change once Render returns.
 func (r *Renderer) Render(s *scene.Scene) []image.Rectangle {
+	r.d.fold.Snap = r.Snap
 	r.drawCanvases(s)
 	if r.whole(s) || r.Image.W != s.Width || r.Image.H != s.Height {
 		// A new size, or Image was released (Release).
@@ -89,6 +95,10 @@ func (r *Renderer) whole(s *scene.Scene) bool {
 
 // Invalidate makes the next Render draw everything.
 func (r *Renderer) Invalidate() { r.diff.Invalidate() }
+
+// ByKept reports whether the last Render compared its scene with the last
+// by the scene's Kept runs (scene.Differ.ByKept).
+func (r *Renderer) ByKept() bool { return r.diff.ByKept() }
 
 // opBounds returns where each operation of s draws, within the clips
 // around it, for a renderer without a last scene.

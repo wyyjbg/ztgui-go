@@ -5,6 +5,12 @@ package platform
 type AccessTree struct {
 	// Nodes are the elements in tree order: a parent before its children.
 	Nodes []AccessNode
+	// HitOrder holds the indices of Nodes in paint order, back to front,
+	// when z-ordering (ZIndex, Sticky) or lifted elements make paint order
+	// differ from Nodes' order; nil when Nodes is already in paint order.
+	// Hit tests walk it from the end, picking the last node whose Visible
+	// contains the point.
+	HitOrder []int
 	// Focus is the ID of the element with the keyboard focus, 0 for none.
 	Focus uint64
 	// Announcements are texts for assistive technology to read out once,
@@ -20,6 +26,26 @@ type AccessTree struct {
 	// chosen, for a bridge whose screen reader reads no chosen state of
 	// cells to say with its name.
 	Selected string
+	// Words are what a bridge calls the elements' roles where the
+	// platform's accessibility API has no names of its own, in the
+	// window's language (AccessWords); nil without any, as a tree not
+	// made by package ui, whose bridge says its own.
+	Words *AccessWords
+}
+
+// AccessWords are the words of the roles of an AccessTree that the
+// platform's accessibility API has no names of its own for, as package
+// ui gives them in the language the app shows, from MyGo's own strings:
+// Windows' UI Automation reads LocalizedControlType and
+// LocalizedLandmarkType verbatim, as Narrator and NVDA speak them.
+type AccessWords struct {
+	ToggleSwitch, MenuButton, RadioGroup, Dialog, AlertDialog, Popup, Heading string
+	Region, Log, Timer, Alert, Article, Deletion, Insertion                   string
+	RowHeader, TabPanel, SearchBox                                            string
+	// Main, Banner, ContentInfo and Complementary name the landmarks;
+	// LocalizedLandmarkType says none for main, whose type Windows
+	// translates.
+	Main, Banner, ContentInfo, Complementary string
 }
 
 // AccessNode is an element of an AccessTree.
@@ -33,10 +59,16 @@ type AccessNode struct {
 	// Label names the element; Value is its value, as the text of a text
 	// field, for elements that have one.
 	Label, Value string
-	// Bounds is the element's visible box, in DIPs relative to the
-	// surface.
+	// Bounds is the element's box, in DIPs relative to the surface: all
+	// of it, as assistive technology frames it, even where a scroll
+	// container around it cuts it.
 	Bounds RectF
-	States AccessStates
+	// Visible is what the window shows of Bounds, cut by the containers
+	// around it that clip, in the same DIPs: empty when none of it shows.
+	// Hit tests find elements by it, so that a row scrolled up
+	// under a list's edge is not found at the control above the list.
+	Visible RectF
+	States  AccessStates
 	// Min, Max and Now are the range and the value of a slider or a
 	// progress bar; Now is below Min for progress of unknown length. Step
 	// is how far an increment moves the value, 0 for none.
@@ -45,6 +77,9 @@ type AccessNode struct {
 	// and Placeholder what it shows while empty.
 	SelStart, SelEnd int
 	Placeholder      string
+	// ValueStart is where Value starts in the text of a text field that
+	// tells only a part of it, in UTF-16 code units.
+	ValueStart int
 	// Description tells more about the element than its name, as help
 	// text read after it: a field's description and its error, or a
 	// tooltip.
@@ -266,6 +301,9 @@ const (
 	RoleBanner
 	RoleContentInfo
 	RoleComplementary
+	// RoleForm is the landmark of a form, ARIA's form, HTML's form: a
+	// landmark only with a name, a group without one.
+	RoleForm
 )
 
 // Tabular reports whether nodes of a role hold rows of cells: tables,
@@ -492,4 +530,12 @@ const (
 	// AccessInsertText replaces the selection of a text field with Text,
 	// as typing it does: at the caret when nothing is selected.
 	AccessInsertText
+	// AccessScrollUp, AccessScrollDown, AccessScrollLeft and
+	// AccessScrollRight show what is above, below, left or right by about
+	// a page, scrolling the innermost container around the element that can
+	// go that way; the event is handled if one did.
+	AccessScrollUp
+	AccessScrollDown
+	AccessScrollLeft
+	AccessScrollRight
 )

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall/js"
 	"time"
@@ -27,7 +28,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 )
 
-var errUnsupported = errors.New("mygo: browsers do not support this")
+var errUnsupported = platform.Unsupported("mygo: browsers do not support this")
 
 // Backend is the browser backend.
 type Backend struct {
@@ -48,9 +49,12 @@ type Backend struct {
 	clipData transfer.Data
 	// source is the appearance the app asked for: "light", "dark" or
 	// "system".
-	source string
-	mac    bool
-	funcs  []js.Func
+	source        string
+	mac           bool
+	startedHidden bool
+	stateHidden   bool
+	watchingState bool
+	funcs         []js.Func
 }
 
 // New returns the browser backend.
@@ -75,15 +79,18 @@ func goroutineID() uint64 {
 func (b *Backend) Name() string { return "js/webgl2" }
 
 func (b *Backend) Init(h platform.AppHandler, _ platform.AppOptions) error {
-	if js.Global().Get("document").IsUndefined() {
+	doc := js.Global().Get("document")
+	if doc.IsUndefined() {
 		return errors.New("mygo: no document to draw in (a worker?)")
 	}
 	b.h = h
 	b.mainID = goroutineID()
+	b.startedHidden = doc.Get("hidden").Truthy()
 	installFiles()
 	nav := js.Global().Get("navigator")
 	platformName := nav.Get("platform")
 	b.mac = !platformName.IsUndefined() && len(platformName.String()) >= 3 && platformName.String()[:3] == "Mac"
+	platform.MacBrowser = b.mac
 	changed := b.funcOf(func(js.Value, []js.Value) any {
 		b.sync(func() { b.h.ThemeChanged() })
 		return nil
@@ -135,7 +142,20 @@ func (b *Backend) Quit() {
 	}
 }
 
-func (b *Backend) IsMainThread() bool { return b.mainID == 0 || goroutineID() == b.mainID }
+// mainGoroutine is the goroutine that initializes packages, which then
+// runs the app's main function.
+var mainGoroutine = goroutineID()
+
+// IsMainThread reports whether the caller runs on the main goroutine. Before
+// Init that is the one main runs on, so that a goroutine main starts before
+// App.Run is told apart from main.
+func (b *Backend) IsMainThread() bool {
+	id := b.mainID
+	if id == 0 {
+		id = mainGoroutine
+	}
+	return goroutineID() == id
+}
 
 func (b *Backend) Signal() {
 	select {
@@ -205,7 +225,7 @@ func (b *Backend) removeWindow(w *window) {
 func (*Backend) SetApplicationMenu(*platform.Menu) {}
 func (*Backend) UpdateMenuItem(*platform.MenuItem) {}
 func (b *Backend) App() platform.AppController     { return app{} }
-func (b *Backend) Dialogs() platform.Dialogs       { return dialogs{} }
+func (b *Backend) Dialogs() platform.Dialogs       { return dialogs{b} }
 func (b *Backend) Clipboard() platform.Clipboard   { return clipboard{b} }
 func (b *Backend) Shell() platform.Shell           { return shell{} }
 func (b *Backend) Screen() platform.Screen         { return screen{} }
@@ -214,12 +234,12 @@ func (b *Backend) Power() platform.Power           { return power{} }
 func (*Backend) NewTray(string, platform.TrayHandler) (platform.Tray, error) {
 	return nil, errUnsupported
 }
-func (*Backend) RegisterHotkey(int, string, string) error { return errUnsupported }
-func (*Backend) UnregisterHotkey(int)                     {}
-func (*Backend) NotificationsSupported() bool             { return false }
-func (*Backend) WebViewAvailable() bool                   { return false }
-func (*Backend) RemoveNotification(string)                {}
-func (*Backend) RemoveAllNotifications()                  {}
+func (*Backend) RegisterHotkey(int, string, platform.HotkeyOptions) error { return errUnsupported }
+func (*Backend) UnregisterHotkey(int)                                     {}
+func (*Backend) NotificationsSupported() bool                             { return false }
+func (*Backend) WebViewAvailable() bool                                   { return false }
+func (*Backend) RemoveNotification(string)                                {}
+func (*Backend) RemoveAllNotifications()                                  {}
 
 func (*Backend) ShowNotification(_ *platform.Notification, done func(error)) {
 	done(errUnsupported)
@@ -316,10 +336,18 @@ func (app) Region() platform.Region {
 // localeKey is the key of localStorage the app's language is kept under.
 const localeKey = "mygo:locale"
 
+// localStorage returns the page's localStorage, and panics where the page
+// may not use it: in a sandboxed frame, or with cookies blocked. Its getter
+// throws there, which Value.Get lets end the program, and a call of
+// Reflect.get makes a panic.
+func localStorage() js.Value {
+	return js.Global().Get("Reflect").Call("get", js.Global(), "localStorage")
+}
+
 // SavedLocale reads the app's language from the page's localStorage.
 func (app) SavedLocale() (tag string, kept bool) {
 	defer func() { recover() }() // storage the page may not use
-	if v := js.Global().Get("localStorage").Call("getItem", localeKey); v.Type() == js.TypeString {
+	if v := localStorage().Call("getItem", localeKey); v.Type() == js.TypeString {
 		tag = v.String()
 	}
 	return tag, true
@@ -328,7 +356,7 @@ func (app) SavedLocale() (tag string, kept bool) {
 // SaveLocale keeps the app's language in the page's localStorage.
 func (app) SaveLocale(tag string) bool {
 	defer func() { recover() }()
-	storage := js.Global().Get("localStorage")
+	storage := localStorage()
 	if tag == "" {
 		storage.Call("removeItem", localeKey)
 	} else {
@@ -352,10 +380,93 @@ func (app) SetLanguages(tags []string, rtl bool) {
 	root.Set("dir", dir)
 }
 
-type dialogs struct{}
+type dialogs struct{ b *Backend }
 
-func (dialogs) ShowOpenDialog(_ platform.Window, _ *platform.OpenDialogOptions, cb func([]string, error)) {
-	cb(nil, errUnsupported)
+// ShowOpenDialog opens a hidden <input type="file"> picker in the browser.
+// Chosen files are read into the virtual /mygo-drop filesystem (files.go) so
+// callers can open them through os.ReadFile / os.Open just like dropped files.
+// Directory-only selection is unsupported in browsers.
+func (d dialogs) ShowOpenDialog(_ platform.Window, opts *platform.OpenDialogOptions, cb func([]string, error)) {
+	if opts != nil && opts.OpenDirectories && !opts.OpenFiles {
+		cb(nil, errUnsupported)
+		return
+	}
+	doc := js.Global().Get("document")
+	if doc.IsUndefined() || doc.IsNull() {
+		cb(nil, errUnsupported)
+		return
+	}
+	in := doc.Call("createElement", "input")
+	in.Set("type", "file")
+	if opts != nil {
+		if opts.Multiple {
+			in.Set("multiple", true)
+		}
+		if accept := dialogAccept(opts.Filters); accept != "" {
+			in.Set("accept", accept)
+		}
+	}
+	var onChange, onCancel js.Func
+	var once sync.Once
+	finish := func(paths []string, err error) {
+		once.Do(func() {
+			onChange.Release()
+			onCancel.Release()
+			d.b.sync(func() { cb(paths, err) })
+		})
+	}
+	onCancel = js.FuncOf(func(js.Value, []js.Value) any {
+		finish(nil, nil)
+		return nil
+	})
+	onChange = js.FuncOf(func(js.Value, []js.Value) any {
+		files := jsFileList(in.Get("files"))
+		if len(files) == 0 {
+			finish(nil, nil)
+			return nil
+		}
+		readJSFiles(d.b, files, func(names, _ []string, data [][]byte, err error) {
+			// No paths and no error is a cancel: files that could not be
+			// read are told, with the paths of those that could.
+			if len(names) == 0 {
+				finish(nil, err)
+				return
+			}
+			finish(drops.add(names, data), err)
+		})
+		return nil
+	})
+	in.Call("addEventListener", "change", onChange)
+	in.Call("addEventListener", "cancel", onCancel)
+	in.Call("click")
+}
+
+// dialogAccept turns platform FileFilters into an HTML <input accept> list.
+func dialogAccept(filters []platform.FileFilter) string {
+	var parts []string
+	seen := map[string]bool{}
+	add := func(tok string) {
+		if tok == "" || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		parts = append(parts, tok)
+	}
+	for _, f := range filters {
+		for _, m := range f.MIMETypes {
+			add(strings.TrimSpace(m))
+		}
+		for _, ext := range f.Extensions {
+			ext = strings.TrimSpace(ext)
+			ext = strings.TrimPrefix(ext, "*")
+			ext = strings.TrimPrefix(ext, ".")
+			if ext == "" || ext == "*" {
+				continue
+			}
+			add("." + ext)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func (dialogs) ShowSaveDialog(_ platform.Window, _ *platform.SaveDialogOptions, cb func(string, error)) {
@@ -407,9 +518,14 @@ func (c clipboard) WriteText(text string) {
 	c.b.clipData = transfer.TextData(text)
 	c.b.mu.Unlock()
 	if cb := js.Global().Get("navigator").Get("clipboard"); !cb.IsUndefined() {
-		p := cb.Call("writeText", text)
-		p.Call("catch", js.Global().Get("Function").New("")) // without the user acting
+		ignoreRejection(cb.Call("writeText", text)) // without the user acting
 	}
+}
+
+// Function.prototype is itself a no-op function. Unlike new Function(""),
+// it works on pages whose content security policy forbids eval.
+func ignoreRejection(p js.Value) {
+	p.Call("catch", js.Global().Get("Function").Get("prototype"))
 }
 
 // WriteTextThen writes text as WriteText does, and gives done what the
@@ -454,19 +570,10 @@ func (c clipboard) ReadData(formats []transfer.Format) (transfer.Data, error) {
 	c.b.mu.Lock()
 	d := c.b.clipData
 	c.b.mu.Unlock()
-	var reps []transfer.Representation
-	for _, f := range formats {
-		if b, err := d.Read(f); err == nil {
-			reps = append(reps, transfer.Bytes(f, b))
-		}
-	}
 	if formats == nil {
 		return d, nil
 	}
-	if len(reps) == 0 {
-		return transfer.Data{}, nil
-	}
-	return transfer.New(transfer.NewItem(reps...)), nil
+	return d.Materialize(formats)
 }
 
 // WriteData keeps data's text formats, which the copy event under way
@@ -501,23 +608,72 @@ func (c clipboard) Formats() []transfer.Format {
 	return c.b.clipData.Formats()
 }
 
-func (clipboard) Flush() error                 { return nil }
-func (clipboard) Close()                       {}
-func (clipboard) ReadHTML() string             { return "" }
-func (clipboard) WriteHTML(string)             {}
-func (clipboard) ReadImage() []byte            { return nil }
-func (clipboard) WriteImage([]byte) error      { return errUnsupported }
-func (c clipboard) Clear()                     { c.WriteText("") }
-func (c clipboard) AvailableFormats() []string { return []string{"text/plain"} }
+func (clipboard) Flush() error { return nil }
+func (clipboard) Close()       {}
+
+func (c clipboard) ReadHTML() string {
+	c.b.mu.Lock()
+	d := c.b.clipData
+	c.b.mu.Unlock()
+	b, err := d.Read(transfer.HTML)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func (clipboard) WriteHTML(string) {}
+
+func (c clipboard) ReadImage() []byte {
+	c.b.mu.Lock()
+	d := c.b.clipData
+	c.b.mu.Unlock()
+	b, err := d.Read(transfer.PNG)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func (clipboard) WriteImage([]byte) error { return errUnsupported }
+func (c clipboard) Clear()                { c.WriteText("") }
+
+func (c clipboard) AvailableFormats() []string {
+	c.b.mu.Lock()
+	d := c.b.clipData
+	c.b.mu.Unlock()
+	fs := d.Formats()
+	if len(fs) == 0 {
+		return []string{string(transfer.Text)}
+	}
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = string(f)
+	}
+	return out
+}
 
 type shell struct{}
 
-func (shell) OpenExternal(url string) error {
+// OpenExternal opens url in a new tab. The browser throws for one it can't
+// parse, as http://localhost:80800, which may be a link in text the app
+// did not write.
+func (shell) OpenExternal(url string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			e, ok := r.(js.Error)
+			if !ok {
+				panic(r)
+			}
+			err = e
+		}
+	}()
 	js.Global().Call("open", url, "_blank", "noopener")
 	return nil
 }
 func (shell) OpenPath(string) error                  { return errUnsupported }
 func (shell) ShowItemInFolder(string)                {}
+func (shell) RevealItem(_ string, done func(error))  { done(platform.ErrUnsupported) }
 func (shell) TrashItem(string) error                 { return errUnsupported }
 func (shell) TrashItemResult(string) (string, error) { return "", platform.ErrUnsupported }
 func (shell) PreviewItem(string) error               { return errUnsupported }

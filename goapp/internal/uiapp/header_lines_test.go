@@ -12,6 +12,7 @@ package uiapp
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -24,9 +25,9 @@ func TestHeaderLinesOnlyOnRowTab(t *testing.T) {
 			"summary": "晋级率（昨日 20261130 涨停 226 只）：1进2 6/80=8% ｜ 连板总晋级 21/226=9.3%",
 			"note":    "分母是东财涨停池顶上：7709 自算那份还在扫，一到就换回",
 		}
-		tt := ui.NewTester(func(c *ui.Context) {
-			applyBrandTheme(c)
-			ui.Column(c).Fill().Gap(0).Children(func() { u.headerLines(c) })
+		tt := ui.NewTester(func() {
+			applyBrandTheme()
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() { u.headerLines() })
 		}, 1520, 120)
 		tt.Frame()
 		img := tt.Image()
@@ -65,9 +66,9 @@ func TestHeaderLinesSurvivesBadTabIndex(t *testing.T) {
 		if u.headerLinesVisible() {
 			t.Errorf("tab=%d 说要显示这两行", tab)
 		}
-		tt := ui.NewTester(func(c *ui.Context) {
-			applyBrandTheme(c)
-			ui.Column(c).Fill().Gap(0).Children(func() { u.headerLines(c) })
+		tt := ui.NewTester(func() {
+			applyBrandTheme()
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() { u.headerLines() })
 		}, 600, 120)
 		tt.Frame()
 		if n := countNearIn(tt.Image(), ColPromo, 20, allPx); n != 0 {

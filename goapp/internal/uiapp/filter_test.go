@@ -22,13 +22,11 @@ func TestFilterSeesTruncatedBlockMembership(t *testing.T) {
 			"concept_blocks":      "芯片、光伏、创投概念",
 			"concept_blocks_full": "芯片、光伏、创投概念"},
 	}
-	m.grid.SetAll(rows)
-
-	// Grid 的过滤是在 SetAll/Upsert 时生效的（present/table.go:86-101），界面每拍都会
-	// SetAll 一遍，所以搜索框下一拍就见效；测试里手写一拍。
+	m.raw = rows
+	m.rebuildRows()
 	see := func(text string) []map[string]any {
 		m.setFilter(text)
-		m.grid.SetAll(rows)
+
 		return m.grid.Rows()
 	}
 

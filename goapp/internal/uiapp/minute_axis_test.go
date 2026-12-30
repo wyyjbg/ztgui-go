@@ -11,7 +11,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
+	s "github.com/egoist/mygo/style"
 )
 
 // minuteCanvas 只画分时那一格，尺寸固定，方便按 DIP 断言（padL=44/padR=54 → 绘图区 [44,466]）。
@@ -27,7 +27,7 @@ func minuteCanvas(t *testing.T, res map[string]any) (*image.RGBA, int) {
 // inkRows 某个竖直条带里，某种色「有墨的行」聚成段，返回每段的中心 y（找刻度文字用）。
 // 为什么用它而不是找网格线：分时面积是半透明填充，画在它下面的网格线颜色会被改掉，
 // 按颜色找线会漏（实测只找到 5 条里的 2 条）；刻度文字在 margin 里，不会被盖。
-func inkRows(img *image.RGBA, want ui.Color, x0, x1, y0, y1, tol int) []int {
+func inkRows(img *image.RGBA, want s.Color, x0, x1, y0, y1, tol int) []int {
 	var out []int
 	start, prev := -1, -100
 	for y := y0; y < y1; y++ {
@@ -58,7 +58,7 @@ func inkRows(img *image.RGBA, want ui.Color, x0, x1, y0, y1, tol int) []int {
 }
 
 // rightmostCol 某色最右出现在哪个 x（-1 = 没有）。
-func rightmostCol(img *image.RGBA, want ui.Color, x0, x1, y0, y1 int) int {
+func rightmostCol(img *image.RGBA, want s.Color, x0, x1, y0, y1 int) int {
 	best := -1
 	for y := y0; y < y1; y++ {
 		for x := x0; x <= x1; x++ {

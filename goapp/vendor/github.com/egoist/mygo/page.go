@@ -44,7 +44,7 @@ func (p *Page) WebView() *WebView { return p.w.webView }
 //
 // has the one of the app's appearance (Theme). The color is 8-bit sRGB
 // with straight alpha, as the page's engine computes it, whatever the CSS
-// syntax: ui.RGB(c.R, c.G, c.B) makes it a ui.Color.
+// syntax: style.RGB(c.R, c.G, c.B) makes it a style.Color.
 //
 // MyGo's runtime in the page tells it, on every platform alike, in pages of
 // any origin, trusted or not; a page it doesn't run in, such as an image
@@ -68,7 +68,7 @@ func (p *Page) ThemeColor() (c color.NRGBA, ok bool) {
 //
 //	page.OnThemeColorChanged(func(c color.NRGBA, ok bool) {
 //		if ok {
-//			toolbar.SetBackground(ui.RGB(c.R, c.G, c.B))
+//			toolbar.SetBackground(s.RGB(c.R, c.G, c.B))
 //		}
 //	})
 func (p *Page) OnThemeColorChanged(fn func(c color.NRGBA, ok bool)) (off func()) {
@@ -290,20 +290,135 @@ func (p *Page) IsPictureInPictureActive() bool {
 	return asked && await(ch)
 }
 
+// MemoryTarget is how much memory a page's web engine aims to use
+// (Page.SetMemoryTarget).
+type MemoryTarget int
+
+const (
+	// MemoryNormal, the default, leaves the page's memory to its web
+	// engine.
+	MemoryNormal = MemoryTarget(platform.MemoryNormal)
+	// MemoryLow asks the web engine to give back what memory of the page
+	// it can, at the cost of time when the page runs or shows again: for
+	// a page the app keeps open while it is idle, rather than closing it
+	// and paying its start-up later.
+	MemoryLow = MemoryTarget(platform.MemoryLow)
+)
+
+// SetMemoryTarget asks the page's web engine to keep its memory low
+// (MemoryLow), or to leave it as it was (MemoryNormal), as an app does
+// for a page it keeps open while it is idle, such as the player of a
+// hidden window between the tracks it plays:
+//
+//	player.Page().SetMemoryTarget(mygo.MemoryLow)    // its track ended
+//	player.Page().SetMemoryTarget(mygo.MemoryNormal) // before it plays again
+//
+// It is a hint: the page goes on running, and the engine decides what it
+// gives back, which is most for a page that doesn't show. The target
+// lasts as the page navigates, until it is set again, and one set before
+// the page's web view is ready applies once it is. It does nothing for an
+// unknown target, for a window showing native UI, after the window closed
+// and where the platform has no such hint:
+//
+//   - Windows: ICoreWebView2_19's MemoryUsageTargetLevel; nothing on
+//     WebView2 runtimes older than it.
+//   - macOS, Linux: nothing, WKWebView and WebKitGTK have no such hint
+//     for a page (WebKit trims its memory as the system asks).
+//   - Phones and browsers: nothing.
+func (p *Page) SetMemoryTarget(target MemoryTarget) {
+	if target != MemoryNormal && target != MemoryLow {
+		return
+	}
+	p.w.page(func(n platform.Window) { n.SetMemoryTarget(platform.MemoryTarget(target)) })
+}
+
+// Suspend suspends a page that doesn't show, as a browser puts a tab to
+// sleep: its scripts, timers and animations stop, its renderer process
+// idles, and the system may give its memory to other processes. A
+// page kept in a hidden window, rather than closed and opened again later,
+// then costs little while it is idle, and Resume brings it back in less
+// time than it would take to load:
+//
+//	player.Hide()
+//	player.Page().Suspend(func(err error) {
+//		if err != nil {
+//			log.Println("player stays awake:", err)
+//		}
+//	})
+//	// later, before it plays again
+//	player.Page().Resume()
+//
+// Suspend returns at once; done, unless nil, runs on the main thread, as
+// events do, with nil once the page is suspended (IsSuspended), or with
+// why it isn't: the page shows (its window is visible, minimized
+// included, or its web view shows in its window's native UI), the web
+// engine keeps it awake (as a browser keeps a tab playing sound awake),
+// the window shows native UI or closed, or the platform can't suspend
+// pages, which errors.ErrUnsupported tells.
+//
+// A suspended page wakes when its window shows (or its web view shows
+// again), when it navigates, and with Resume, which an app calls before it
+// needs the page again, to run its script (Eval) among others.
+//
+//   - Windows: ICoreWebView2_3's TrySuspend, with its web view's
+//     controller made invisible first while the window is hidden (and
+//     visible again when the window shows, or with Resume), as WebView2
+//     suspends only an invisible web view; errors.ErrUnsupported on
+//     WebView2 runtimes older than it.
+//   - macOS, Linux, phones and browsers: errors.ErrUnsupported: WebKit
+//     has no API to suspend a page. It slows the page of a hidden window
+//     down on its own, and WKWebView may suspend it, unless
+//     PageOptions.BackgroundThrottling is ThrottlingOff.
+func (p *Page) Suspend(done func(err error)) {
+	finish := func(err error) {
+		if done != nil {
+			done(err)
+		}
+	}
+	if p.w.content {
+		postMain(func() { finish(errNoPage) })
+		return
+	}
+	onMain(func() {
+		p.w.settleShow()
+		if p.w.native == nil {
+			finish(errDestroyed)
+			return
+		}
+		p.w.native.Suspend(finish)
+	})
+}
+
+// Resume lets a page that Suspend suspended run again, and puts back what
+// Suspend changed to suspend it. It does nothing for a page running, for a
+// window showing native UI, after the window closed and where the platform
+// can't suspend pages.
+func (p *Page) Resume() { p.w.page(platform.Window.Resume) }
+
+// IsSuspended reports whether the page is suspended (Suspend): false once
+// it woke, for a window showing native UI, after the window closed and
+// where the platform can't suspend pages.
+func (p *Page) IsSuspended() bool { return pageGet(p.w, platform.Window.IsSuspended) }
+
 func nrgba(c platform.Color) color.NRGBA { return color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A} }
 
 // PageOptions configure the web page of a window.
 type PageOptions struct {
+	// RuntimeName is the property of window that holds the MyGo runtime.
+	// For example, "desktop" makes it available as window.desktop and leaves
+	// window.mygo to the page. An empty or unavailable name uses "mygo".
+	// The name does not affect which pages may call Go (TrustedOrigins).
+	RuntimeName string
 	// PreloadScript is JavaScript injected into every page before the
-	// page's own scripts, after window.mygo is available.
+	// page's own scripts, after the runtime is available.
 	PreloadScript string
 	// PreloadAllFrames runs PreloadScript in the page's iframes too, of
-	// every origin, as they start; window.mygo isn't there. A browser
+	// every origin, as they start; the runtime isn't there. A browser
 	// sees with it what a player embedded from another site loads.
 	PreloadAllFrames bool
 	// TrustedOrigins lists extra origins, such as "https://example.com",
 	// whose pages may call bound Go methods. By default only the app's own
-	// content can: custom schemes registered with Protocol, file: and
+	// content can: custom schemes handled with package protocol, file: and
 	// about: pages, and loopback dev servers during development. "*"
 	// trusts every origin.
 	TrustedOrigins []string
@@ -355,6 +470,20 @@ type PageOptions struct {
 	//   - Windows: a touchscreen's pinch (WebView2's IsPinchZoomEnabled); a
 	//     WebView2 Runtime without ICoreWebView2Settings5 always zooms.
 	PinchZoom bool
+	// ZoomControl lets the user zoom the page, as ZoomFactor does, with
+	// the wheel and the keys browsers zoom with. It is off by default, as
+	// in desktop apps and for PinchZoom; Page.SetZoomFactor zooms either
+	// way, as do the zoom items of the app's own menu (RoleZoomIn and its
+	// siblings), and Page.ZoomFactor follows the user's zoom:
+	//
+	//   - Windows: Ctrl+wheel, and Ctrl+Plus and Ctrl+Minus where the
+	//     browser's keys are on, which come with DevTools (WebView2's
+	//     IsZoomControlEnabled).
+	//   - macOS: nothing, as WKWebView zooms with no key or wheel of its
+	//     own; the zoom items of the default menu zoom any page.
+	//   - Linux: nothing, as WebKitGTK zooms with no key or wheel of its
+	//     own.
+	ZoomControl bool
 	// UserAgentSuffix appends to the page's user agent instead of
 	// replacing it, as UserAgent does: the app's name and version, such as
 	// "MyApp/1.2", for the sites that read them. It appends to UserAgent
@@ -405,6 +534,28 @@ type PageOptions struct {
 	//
 	//	Page: mygo.PageOptions{Autoplay: mygo.AutoplayAllow}
 	Autoplay Autoplay
+	// HighRefreshRate lets the page render at the display's refresh rate
+	// on ProMotion and high-refresh external displays instead of capping
+	// rendering updates and requestAnimationFrame near 60 FPS, which
+	// WebKit does by default to save power. It is off by default, as
+	// higher frame rates use more GPU time and battery, and it is a
+	// preference rather than a guaranteed frame rate:
+	//
+	//   - macOS: disables WebKit's PreferPageRenderingUpdatesNear60FPSEnabled
+	//     feature on WKPreferences before the web view is created, through
+	//     WebKit's private _features and _setEnabled:forFeature: methods (or
+	//     _experimentalFeatures on older macOS), looked up with
+	//     respondsToSelector:; nothing where WebKit doesn't answer them, or
+	//     in a mygo_appstore build. Never called unless an app sets
+	//     HighRefreshRate.
+	//   - Linux: disables WebKitGTK's PreferPageRenderingUpdatesNear60FPS
+	//     feature (webkit_settings_set_feature_enabled, WebKitGTK 2.42 or
+	//     later; nothing before).
+	//   - Windows: nothing; WebView2 already follows the display's refresh
+	//     rate.
+	//   - iOS and Android: nothing; Android's WebView already follows the
+	//     display's refresh rate, and iOS has no public WKWebView API for it.
+	HighRefreshRate bool
 
 	// SessionState brings back a page as Page.SessionState saved it, in
 	// place of the window's or web view's URL: its back/forward list,
@@ -449,6 +600,10 @@ const (
 	//     window or web view showing a page creates: give that one the
 	//     option, and then no page of the app has its timers throttled.
 	//     A page that asks after it is too late, which the log tells.
+	//   - Android: a web view that native UI doesn't show isn't paused, so
+	//     its page stays visible and draws on. The web views of an app
+	//     share a renderer thread there: one drawing heavy frames slows
+	//     the others' pages and Eval.
 	//
 	// The page of a hidden or minimized window still goes hidden
 	// (document.visibilityState) on macOS and Linux, and so does a web

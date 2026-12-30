@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -252,7 +253,7 @@ func tempBandName(v float64) string {
 
 // tempColorOf 分档色。**替换**：旧口 tempHot/tempMid/tempCool = #ff6b6b/#ffd166/#7fb0d0，
 // 色板里只有中间那档有对应 token（ColPromo），上下两档按「不新增色值」退到 ColUp（热）/ColInfo（冷）。
-func tempColorOf(v float64) ui.Color {
+func tempColorOf(v float64) style.Color {
 	t := tempClamp(v)
 	switch {
 	case t >= 80:
@@ -404,7 +405,7 @@ func tempLayout(r ui.Rect) tempPanels {
 	return p
 }
 
-// paintTemp 画情绪温度（上=温度折线，下=880003 日K）。px/py/over 来自 build 期的 PointerPosition。
+// paintTemp 画情绪温度（上=温度折线，下=880003 日K）。px/py/over 来自画布指针事件。
 func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over bool) {
 	u.logRenderPath(p)
 	p.Fill(r, chBG, 4)
@@ -416,7 +417,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 
 	// 旧口 header 在画布顶部 15px 处（charts.js:324-326）：这里要加 r.Y —— Draw 的 r 是**窗口坐标**，
 	// 画布不在窗口原点（真窗口里漏了就会盖到品牌栏上）。
-	p.Text(r.X+10, r.Y+7, "情绪温度 / 平均股价", 13, ColFG)
+	chartText(p, r.X+10, r.Y+7, "情绪温度 / 平均股价", 13, ColFG)
 	if h := tempHeadRight(ts.P); h != "" {
 		u.drawRightText(p, r.X+r.W-10, r.Y+7, 12, h, ColDim)
 	}
@@ -433,7 +434,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 
 	lay := tempLayout(r)
 	if lay.TooSmall {
-		p.Text(r.X+10, r.Y+28, fmt.Sprintf("窗口太小（画布只剩 %d×%d DIP，温度图至少要高 %d）",
+		chartText(p, r.X+10, r.Y+28, fmt.Sprintf("窗口太小（画布只剩 %d×%d DIP，温度图至少要高 %d）",
 			int(r.W), int(r.H), int(tempMinH)), 11, ColWarn)
 		return
 	}
@@ -459,7 +460,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 	}
 	u.drawRightText(p, x0-4, lay.Top-6, 11, "100", ColDim)
 	u.drawRightText(p, x0-4, lay.TempBot-6, 11, "0", ColDim)
-	p.Stroke(ui.Rect{X: x0, Y: lay.Top, W: w, H: lay.TempBot - lay.Top}, curveFrameCol, 0, 1)
+	p.Border(ui.Rect{X: x0, Y: lay.Top, W: w, H: lay.TempBot - lay.Top}, curveFrameCol, 1, 0)
 
 	// ---- 下图：880003 日K ----
 	hasIdx := avgRows > 0 && len(avg.C) > 0
@@ -484,7 +485,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 					u.drawRightText(p, x0-4, y-6, 11, strconv.FormatFloat(pr, 'f', dg, 64), ColDim)
 				}
 			}
-			p.Stroke(ui.Rect{X: x0, Y: kTop, W: w, H: kH}, curveFrameCol, 0, 1)
+			p.Border(ui.Rect{X: x0, Y: kTop, W: w, H: kH}, curveFrameCol, 1, 0)
 			vmax := 0.0
 			for _, v := range avg.V {
 				if v > vmax {
@@ -515,7 +516,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 					}
 				}
 			})
-			p.Text(x0+4, kTop+2, fmt.Sprintf("平均股价 880003（%d 个交易日）", n), 11, ColDim)
+			chartText(p, x0+4, kTop+2, fmt.Sprintf("平均股价 880003（%d 个交易日）", n), 11, ColDim)
 		}
 	} else {
 		u.drawCentered(p, (x0+lay.X1)/2, (lay.CTop+lay.CBot)/2-8, 12, "无数据（880003 平均股价暂时取不到）", ColDim)
@@ -577,7 +578,7 @@ func (u *uiRuntime) paintTemp(p *ui.Painter, r ui.Rect, px, py float32, over boo
 		}
 		u.drawCentered(p, x, lay.CBot+3, 11, tempDayShort(dates[i]), ColDim)
 	}
-	p.Text(r.X+10, r.Y+r.H-tempFoot, tempFooterNote(), 11, ColDim)
+	chartText(p, r.X+10, r.Y+r.H-tempFoot, tempFooterNote(), 11, ColDim)
 
 	// ---- 悬停：贯穿两图的竖线 + 读数（旧口 charts.js:1450-1466 有这条，所以接上）----
 	if !over || n == 0 {

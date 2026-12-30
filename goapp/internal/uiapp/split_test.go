@@ -14,6 +14,7 @@ import (
 	"math"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -55,12 +56,12 @@ func splitFixture(t *testing.T, w, h int) (*uiRuntime, *ui.Tester) {
 	u := &uiRuntime{m: newModel(nil, nil)}
 	u.m.grid.SetAll(fakeRows(241))
 	u.m.autoSelectFirst()
-	tt := ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Children(func() {
-			u.mainPanes(c)
+	tt := ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+			u.mainPanes()
 		})
-	}, w, h)
+	}, float32(w), float32(h))
 	tt.Frame()
 	return u, tt
 }
@@ -113,20 +114,20 @@ func TestCursorSaysDraggable(t *testing.T) {
 	if !ok {
 		t.Fatalf("没有横分隔线")
 	}
-	tt.Move(v.X+1, v.Y+v.H/2) // 拖拽柄横跨分隔线两侧 ~1.5 DIP（split.go:212）
+	tt.MoveTo(ui.Point{X: v.X + 1, Y: v.Y + v.H/2}) // 拖拽柄横跨分隔线两侧 ~1.5 DIP（split.go:212）
 	tt.Frame()
-	if g := tt.Cursor(); g != ui.CursorResizeEW {
+	if g := tt.Cursor(); g != s.CursorResizeEW {
 		t.Errorf("压在竖分隔线上光标是 %v，不是 CursorResizeEW：现场看不出这里能拖", g)
 	}
-	tt.Move(hz.X+hz.W/2, hz.Y+1)
+	tt.MoveTo(ui.Point{X: hz.X + hz.W/2, Y: hz.Y + 1})
 	tt.Frame()
-	if g := tt.Cursor(); g != ui.CursorResizeNS {
+	if g := tt.Cursor(); g != s.CursorResizeNS {
 		t.Errorf("压在两图之间的横分隔线上光标是 %v，不是 CursorResizeNS", g)
 	}
 	// 离开分隔线要恢复普通光标，否则整屏都是「可以拖」的假信号。
-	tt.Move(v.X-300, v.Y+20)
+	tt.MoveTo(ui.Point{X: v.X - 300, Y: v.Y + 20})
 	tt.Frame()
-	if g := tt.Cursor(); g == ui.CursorResizeEW {
+	if g := tt.Cursor(); g == s.CursorResizeEW {
 		t.Errorf("离开分隔线 300 DIP 还是 ResizeEW：光标提示粘住了")
 	}
 }
@@ -141,10 +142,10 @@ func TestSideSplitDragsAndDoubleClickResets(t *testing.T) {
 	from := u.m.sidePct
 
 	// 往右拖 150 DIP：左块（表）占比要涨。
-	tt.Press(before.X, before.Y+before.H/2)
-	tt.Move(before.X+75, before.Y+before.H/2)
-	tt.Move(before.X+150, before.Y+before.H/2)
-	tt.Release(before.X+150, before.Y+before.H/2)
+	tt.Press(ui.Point{X: before.X, Y: before.Y + before.H/2}, 0)
+	tt.MoveTo(ui.Point{X: before.X + 75, Y: before.Y + before.H/2})
+	tt.MoveTo(ui.Point{X: before.X + 150, Y: before.Y + before.H/2})
+	tt.Release(ui.Point{X: before.X + 150, Y: before.Y + before.H/2})
 	tt.Frame()
 
 	after, ok := splitterRect(tt, false)
@@ -160,8 +161,7 @@ func TestSideSplitDragsAndDoubleClickResets(t *testing.T) {
 	}
 
 	// 双击回默认（SplitReset）。
-	tt.ClickAt(after.X, after.Y+after.H/2)
-	tt.ClickAt(after.X, after.Y+after.H/2)
+	tt.ClickCount(ui.Point{X: after.X, Y: after.Y + after.H/2}, 2)
 	tt.Frame()
 	back, ok := splitterRect(tt, false)
 	if !ok {
@@ -176,9 +176,9 @@ func TestSideSplitDragsAndDoubleClickResets(t *testing.T) {
 	// MyGo 自己的硬下限是各留 40 DIP（split.go:78 `minPane = t.Space(10)`），但这边**先到我们定的 75%/25%**：
 	// 1520 宽下右侧最少 ≈380 DIP，跟旧口 `#side{min-width:330px}`（style.css:117）一个量级。
 	x1 := pin(back.X+1200, 1, 1519)
-	tt.Press(back.X, back.Y+back.H/2)
-	tt.Move(x1, back.Y+back.H/2)
-	tt.Release(x1, back.Y+back.H/2)
+	tt.Press(ui.Point{X: back.X, Y: back.Y + back.H/2}, 0)
+	tt.MoveTo(ui.Point{X: x1, Y: back.Y + back.H/2})
+	tt.Release(ui.Point{X: x1, Y: back.Y + back.H/2})
 	tt.Frame()
 	maxEdge, ok := splitterRect(tt, false)
 	if !ok {
@@ -195,9 +195,9 @@ func TestSideSplitDragsAndDoubleClickResets(t *testing.T) {
 
 	// 反向：拖到最左停在 25%（表不会被拖没）。
 	x2 := pin(maxEdge.X-1200, 1, 1519)
-	tt.Press(maxEdge.X, maxEdge.Y+maxEdge.H/2)
-	tt.Move(x2, maxEdge.Y+maxEdge.H/2)
-	tt.Release(x2, maxEdge.Y+maxEdge.H/2)
+	tt.Press(ui.Point{X: maxEdge.X, Y: maxEdge.Y + maxEdge.H/2}, 0)
+	tt.MoveTo(ui.Point{X: x2, Y: maxEdge.Y + maxEdge.H/2})
+	tt.Release(ui.Point{X: x2, Y: maxEdge.Y + maxEdge.H/2})
 	tt.Frame()
 	minEdge, ok := splitterRect(tt, false)
 	if !ok {
@@ -218,10 +218,10 @@ func TestChartSplitDrags(t *testing.T) {
 	}
 	from := u.m.chartPct
 
-	tt.Press(before.X+before.W/2, before.Y)
-	tt.Move(before.X+before.W/2, before.Y+40)
-	tt.Move(before.X+before.W/2, before.Y+80)
-	tt.Release(before.X+before.W/2, before.Y+80)
+	tt.Press(ui.Point{X: before.X + before.W/2, Y: before.Y}, 0)
+	tt.MoveTo(ui.Point{X: before.X + before.W/2, Y: before.Y + 40})
+	tt.MoveTo(ui.Point{X: before.X + before.W/2, Y: before.Y + 80})
+	tt.Release(ui.Point{X: before.X + before.W/2, Y: before.Y + 80})
 	tt.Frame()
 
 	after, ok := splitterRect(tt, true)
@@ -236,8 +236,7 @@ func TestChartSplitDrags(t *testing.T) {
 		t.Errorf("横线只挪了 %.1f DIP（拖了 80）：分时的高度没跟着走", after.Y-before.Y)
 	}
 
-	tt.ClickAt(after.X+after.W/2, after.Y)
-	tt.ClickAt(after.X+after.W/2, after.Y)
+	tt.ClickCount(ui.Point{X: after.X + after.W/2, Y: after.Y}, 2)
 	tt.Frame()
 	if math.Abs(float64(u.m.chartPct-chartSplitDefault)) > 1 {
 		t.Errorf("双击没回到 1:1：chartPct=%v（要 %v）", u.m.chartPct, chartSplitDefault)
@@ -257,9 +256,9 @@ func TestChartSplitDrags(t *testing.T) {
 			t.Fatalf("找不到横分隔线")
 		}
 		y1 := pin(cur.Y+want.dy, 1, 919) // 指针不能出窗口（测试窗 920 高）：贴到边上就足够把占比顶到限位
-		tt.Press(cur.X+cur.W/2, cur.Y)
-		tt.Move(cur.X+cur.W/2, y1)
-		tt.Release(cur.X+cur.W/2, y1)
+		tt.Press(ui.Point{X: cur.X + cur.W/2, Y: cur.Y}, 0)
+		tt.MoveTo(ui.Point{X: cur.X + cur.W/2, Y: y1})
+		tt.Release(ui.Point{X: cur.X + cur.W/2, Y: y1})
 		tt.Frame()
 		t.Logf("%s：chartPct=%.2f（软限位 %v）", want.name, u.m.chartPct, want.pct)
 		if math.Abs(float64(u.m.chartPct-want.pct)) > 0.5 {
@@ -280,10 +279,10 @@ func TestSplitOnlyOnChartPages(t *testing.T) {
 			}
 		}
 		u.m.tab = i
-		tt := ui.NewTester(func(c *ui.Context) {
-			applyBrandTheme(c)
-			ui.Column(c).Fill().Gap(0).Children(func() {
-				u.mainPanes(c)
+		tt := ui.NewTester(func() {
+			applyBrandTheme()
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+				u.mainPanes()
 			})
 		}, 1520, 920)
 		tt.Frame()

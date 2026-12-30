@@ -1,6 +1,7 @@
 package mygo
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 )
 
 // fileStamp tells whether a file changed: its modification time and size
@@ -58,20 +60,39 @@ const (
 // anything: a document whose file another app changed is not written
 // (ErrDocumentChanged), but marked in conflict.
 func (b *docBase) write(target string, op writeOp) (bool, error) {
+	wrote, moved, err := b.writeHoldingIO(target, op)
+	if !wrote || err != nil {
+		return false, err
+	}
+	// addRecent waits for the main thread, which may wait for io.
+	if moved {
+		addRecent(target)
+		b.watch()
+	}
+	b.notify()
+	return true, nil
+}
+
+// writeHoldingIO is the part of write that takes and holds io; moved tells
+// that the document became the file at target.
+func (b *docBase) writeHoldingIO(target string, op writeOp) (wrote, moved bool, err error) {
 	snap := b.ops.capture()
 	b.io.Lock()
 	defer b.io.Unlock()
 	b.mu.Lock()
 	if b.closed && op == writeAutosave {
 		b.mu.Unlock()
-		return false, nil
+		return false, false, nil
 	}
 	known, deleted := b.stamp, b.deleted
+	if op != writeSaveAs {
+		target = b.path // where a rename since moved it
+	}
 	b.mu.Unlock()
 	if op == writeSave || op == writeAutosave {
 		now, exists, err := statStamp(target)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if exists && (!now.same(known) || deleted) {
 			b.mu.Lock()
@@ -81,19 +102,19 @@ func (b *docBase) write(target string, op writeOp) (bool, error) {
 			if !was {
 				b.notify()
 			}
-			return false, ErrDocumentChanged
+			return false, false, ErrDocumentChanged
 		}
 	}
 	stamp, err := writeFileSafely(target, snap.write)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	b.mu.Lock()
 	settle := b.ops.markSaved(snap)
 	b.savedAt = snap.at
 	b.stamp = stamp
 	b.conflict, b.deleted = false, false
-	moved := target != b.path
+	moved = target != b.path
 	if moved {
 		b.path = target
 		b.readOnly = false
@@ -113,23 +134,32 @@ func (b *docBase) write(target string, op writeOp) (bool, error) {
 	if drop {
 		b.kind.recovery.remove(b)
 	}
-	if moved {
-		addRecent(target)
-		b.watch()
-	}
-	b.notify()
-	return true, nil
+	return true, moved, nil
 }
 
-// reload reads path again and makes it the content.
-func (b *docBase) reload(path string) error {
+// reload reads b's file again and makes it the content.
+func (b *docBase) reload() error {
 	b.io.Lock()
+	return b.reloadLocked(b.Path(), nil)
+}
+
+// reloadLocked is reload with io held, which it releases. With at, the
+// content is the user's when it changed since that change: the document
+// is in conflict instead.
+func (b *docBase) reloadLocked(path string, at *uint64) error {
 	v, stamp, err := b.kind.readFile(path)
 	if err != nil {
 		b.io.Unlock()
 		return err
 	}
 	b.mu.Lock()
+	if at != nil && b.changes != *at {
+		b.conflict, b.deleted = true, false
+		b.mu.Unlock()
+		b.io.Unlock()
+		b.notify()
+		return nil
+	}
 	b.ops.replace(v)
 	b.stamp = stamp
 	b.conflict, b.deleted = false, false
@@ -157,7 +187,8 @@ func (b *docBase) reload(path string) error {
 // metadata (Backend.ReplaceFile), so that a crash or a full disk never
 // leaves half a file. A symlink's target is replaced, and a file with
 // other hard links, or in a directory the user can't create files in, is
-// written in place, as GIO does.
+// written in place, as GIO does. So is any file the user chose in the App
+// Sandbox, a new one too: the app may write it, and nothing next to it.
 func writeFileSafely(path string, write func(io.Writer) error) (fileStamp, error) {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
@@ -169,7 +200,7 @@ func writeFileSafely(path string, write func(io.Writer) error) (fileStamp, error
 	}
 	tmp, err := createSibling(path)
 	if err != nil {
-		if exists && errors.Is(err, fs.ErrPermission) {
+		if errors.Is(err, fs.ErrPermission) {
 			return writeFileInPlace(path, write)
 		}
 		return fileStamp{}, err
@@ -199,9 +230,16 @@ func writeFileSafely(path string, write func(io.Writer) error) (fileStamp, error
 }
 
 // createSibling creates a hidden file next to path, with the permissions
-// new files get (the umask applies).
+// new files get (the umask applies). It is named after path, but for the end
+// of a long name: path's may be as long as names get.
 func createSibling(path string) (*os.File, error) {
 	dir, base := filepath.Split(path)
+	if n := 100; len(base) > n {
+		for n > 0 && !utf8.RuneStart(base[n]) {
+			n--
+		}
+		base = base[:n]
+	}
 	for range 10 {
 		f, err := os.OpenFile(filepath.Join(dir, "."+base+"."+randomText()[:8]+".tmp"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 		if !errors.Is(err, fs.ErrExist) {
@@ -211,16 +249,31 @@ func createSibling(path string) (*os.File, error) {
 	return nil, errors.New("mygo: cannot create a temporary file next to " + path)
 }
 
+// writeFileInPlace writes the file at path itself, which empties it first.
+// Nothing that fails may cost the user the file: the new contents are made
+// before, and the old ones put back when the new don't fit on the disk.
 func writeFileInPlace(path string, write func(io.Writer) error) (fileStamp, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	var b bytes.Buffer
+	if err := write(&b); err != nil {
+		return fileStamp{}, err
+	}
+	old, oldErr := os.ReadFile(path)
+	known, _, _ := statStamp(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
 	if err != nil {
 		return fileStamp{}, err
 	}
-	err = writeAndSync(f, write)
+	err = writeAndSync(f, func(w io.Writer) error { _, err := w.Write(b.Bytes()); return err })
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
+		if errors.Is(oldErr, fs.ErrNotExist) {
+			os.Remove(path)
+		} else if oldErr == nil && os.WriteFile(path, old, 0) == nil {
+			// The file the document knows, not one another app changed.
+			_ = os.Chtimes(path, time.Time{}, time.Unix(0, known.ModTime))
+		}
 		return fileStamp{}, err
 	}
 	s, _, err := statStamp(path)

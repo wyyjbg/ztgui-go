@@ -17,8 +17,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -30,6 +32,8 @@ type FixtureSource struct {
 	interval time.Duration // 每轮间隔（--fixture-interval）
 	jitter   int           // 每轮轻微扰动几行（--fixture-jitter，0=完全静态）
 
+	workers sync.WaitGroup
+	cancel  context.CancelFunc
 	mu      sync.Mutex
 	status  map[string]any
 	rows    []map[string]any
@@ -123,6 +127,11 @@ func NewFixtureSource(cfg Config, path string, intervalMS, jitter int) (*Fixture
 // Start 立刻推一轮全量，然后按 --fixture-interval 拍增量。
 func (s *FixtureSource) Start(ctx context.Context) error {
 	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return nil
+	}
+	ctx, s.cancel = context.WithCancel(ctx)
 	s.running = true
 	n := len(s.rows)
 	jit := s.jitter
@@ -134,7 +143,7 @@ func (s *FixtureSource) Start(ctx context.Context) error {
 	if s.interval == 0 {
 		return nil
 	}
-	go func() {
+	s.workers.Go(func() {
 		t := time.NewTicker(s.interval)
 		defer t.Stop()
 		for {
@@ -160,9 +169,13 @@ func (s *FixtureSource) Start(ctx context.Context) error {
 			s.round++
 			s.mu.Unlock()
 			s.emitStatus()
-			<-t.C
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				return
+			}
 		}
-	}()
+	})
 	return nil
 }
 
@@ -170,7 +183,12 @@ func (s *FixtureSource) Start(ctx context.Context) error {
 func (s *FixtureSource) Stop() {
 	s.mu.Lock()
 	s.running = false
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
 	s.mu.Unlock()
+	s.workers.Wait()
 }
 
 // SetMode 切模式：off = 连增量都不拍（只想看空转成本时用）。
@@ -251,7 +269,7 @@ func (s *FixtureSource) push(first bool) {
 			code, _ := r["code"].(string)
 			s.sig[code] = fixtureSig(r)
 		}
-		s.cfg.Emit("rows:full", map[string]any{"ts": now, "rows": s.rows})
+		s.cfg.Emit("rows:full", map[string]any{"ts": now, "rows": slices.Clone(s.rows)})
 		return
 	}
 	var changed []map[string]any
@@ -286,7 +304,9 @@ func (s *FixtureSource) perturb(n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		r := s.rows[rand.Intn(len(s.rows))]
+		i := rand.Intn(len(s.rows))
+		r := maps.Clone(s.rows[i])
+		s.rows[i] = r
 		if p, ok := r["price"].(float64); ok && p > 0 {
 			delta := p * (rand.Float64()*0.012 - 0.006) // ±0.6%
 			np := p + delta

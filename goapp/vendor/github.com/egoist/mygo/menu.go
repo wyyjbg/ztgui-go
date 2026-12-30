@@ -122,7 +122,9 @@ const (
 // menu template; after the item has been added to a menu, change its state
 // with the Set methods so native menus update.
 type MenuItem struct {
-	// ID identifies the item for Menu.ItemByID.
+	// ID identifies the item for Menu.ItemByID and matches items across
+	// SetMenu updates (such as in Tray.OnMenuWillOpen) so native items stay
+	// in place.
 	ID    string
 	Label string
 	Type  MenuItemType
@@ -628,6 +630,7 @@ func (m *Menu) snapshotLocked() *platform.Menu {
 func (it *MenuItem) snapshotLocked() *platform.MenuItem {
 	p := &platform.MenuItem{
 		ID:             it.uid,
+		Key:            it.ID,
 		Label:          it.Label,
 		Subtitle:       it.Subtitle,
 		Badge:          it.Badge,
@@ -736,8 +739,17 @@ func performRole(role MenuRole, win *Window) {
 			}
 			return
 		}
-	case RoleReload, RoleForceReload, RoleResetZoom, RoleZoomIn, RoleZoomOut:
+	case RoleReload, RoleForceReload:
 		if win.content {
+			return
+		}
+	case RoleResetZoom, RoleZoomIn, RoleZoomOut:
+		if win.content {
+			// Native UI has no page to zoom: the command goes to the
+			// window, whose shortcuts of the item's key take it, as a
+			// timeline zooms with Cmd+= and Cmd+−; the menu takes the key
+			// before the window sees it.
+			win.contentCommand(string(role))
 			return
 		}
 	}

@@ -74,7 +74,7 @@ func unpack(packed string, lens ...int) []string {
 // the strings.
 func newPool(entries, lens, strs string, count int) pool {
 	p := pool{entries: entries, strings: strs, starts: make([]uint32, count+1)}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		p.starts[i+1] = p.starts[i] + uint32(lens[i])
 	}
 	return p
@@ -457,6 +457,21 @@ func Months(locale string, w Width, standAlone bool) [12]string {
 	base := slotMonths + (ctx*3+monthWidth(w))*12
 	var out [12]string
 	copy(out[:], d.v[base:base+12])
+	return out
+}
+
+// Quarters returns the names of the quarters of the year in locale, the
+// first first, in a width, standing alone or inside a date as Months does
+// ("Q1" of "Q1 2026" but "1st quarter" of a heading, in English).
+func Quarters(locale string, w Width, standAlone bool) [4]string {
+	d := keyOf(locale).dates()
+	ctx := 0
+	if standAlone {
+		ctx = 1
+	}
+	base := slotQuarters + (ctx*3+monthWidth(w))*4
+	var out [4]string
+	copy(out[:], d.v[base:base+4])
 	return out
 }
 

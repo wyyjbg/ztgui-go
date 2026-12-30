@@ -105,7 +105,9 @@ var errNoSession = errors.New("mygo: cookies: a CookiesModule of no session; use
 // The methods are safe from any goroutine once the app is running; on the
 // main thread the app keeps handling events while they wait. Cookies may
 // carry the user's credentials: bind a backend method that does what the
-// page needs rather than giving the page the cookies.
+// page needs rather than giving the page the cookies. On Android, List
+// needs a CookieFilter.URL: its web view lists only the cookies a request
+// sends.
 var Cookies = CookiesModule{calls: &sessionCalls}
 
 // List returns the cookies f chooses, sorted by domain, path and name:
@@ -258,9 +260,10 @@ type nativeResult struct {
 	err     error
 }
 
-// nativeCalls are the calls waiting for the backend, of Cookies and
-// CompileContentRules, which it may never complete once the app quits:
-// stopNativeCalls fails them. It is used on the main thread only.
+// nativeCalls are the calls waiting for the backend, of Cookies,
+// CompileContentRules and clearing browsing data, which it may never
+// complete once the app quits: stopNativeCalls fails them. It is used
+// on the main thread only.
 var nativeCalls = struct {
 	stopped bool
 	next    uint64
@@ -327,7 +330,7 @@ func normalizeCookieKey(name, domain, path string) (platform.CookieKey, error) {
 		if len(host) > 253 {
 			return bad("domain")
 		}
-		for _, label := range strings.Split(host, ".") {
+		for label := range strings.SplitSeq(host, ".") {
 			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 				return bad("domain")
 			}

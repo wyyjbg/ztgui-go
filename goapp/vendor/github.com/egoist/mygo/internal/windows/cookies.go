@@ -195,6 +195,10 @@ func cookieManagerOf(webview uintptr) (uintptr, error) {
 func (a appController) withCookieManager(store platform.DataStore, done func([]platform.Cookie, error), start func(*cookieRequest)) {
 	b := a.b
 	s := b.cookiesOf(store)
+	if s.data.closedProxy() {
+		done(nil, errSessionClosed)
+		return
+	}
 	if s.requests == nil {
 		s.requests = map[*cookieRequest]struct{}{}
 	}
@@ -249,6 +253,9 @@ func (b *Backend) cookieView(s *cookieStore, done func(error)) {
 		for _, fn := range waiting {
 			fn(err)
 		}
+		if s.data.closedProxy() {
+			b.dropStores()
+		}
 	}
 	if err := b.startEnvironment(nil); !webViewBuilt || err != nil {
 		finish(err)
@@ -264,6 +271,15 @@ func (b *Backend) cookieView(s *cookieStore, done func(error)) {
 			return
 		}
 		hr := withHandler(func(hr, controller uintptr) {
+			if s.data.closedProxy() {
+				if controller != 0 {
+					addRef(controller)
+					comCall(controller, ctlClose)
+					release(controller)
+				}
+				finish(errSessionClosed)
+				return
+			}
 			if failed(hr) || controller == 0 {
 				finish(hresultError("cookies: creating a WebView2 controller", hr))
 				return
@@ -278,12 +294,38 @@ func (b *Backend) cookieView(s *cookieStore, done func(error)) {
 				return
 			}
 			s.controller, s.webview = controller, webview
+			var tok int64
+			withHandler(func(_, args uintptr) {
+				if processFailedKind(args) == browserProcessExited {
+					b.post(func() { b.cookieViewExited(s, webview) })
+				}
+			}, func(h uintptr) uintptr {
+				return comCall(webview, wvAddProcessFailed, h, uintptr(unsafe.Pointer(&tok)))
+			})
 			finish(nil)
 		}, func(h uintptr) uintptr { return b.createController(s.data, b.appHwnd, false, h) })
 		if failed(hr) {
 			finish(hresultError("cookies: CreateCoreWebView2Controller", hr))
 		}
 	})
+}
+
+// cookieViewExited lets go of the hidden web view of s once its browser
+// process ended (browserExited), which closed it: the next call makes
+// another.
+func (b *Backend) cookieViewExited(s *cookieStore, webview uintptr) {
+	if s.webview != webview {
+		return
+	}
+	comCall(s.controller, ctlClose)
+	release(s.webview)
+	release(s.controller)
+	s.controller, s.webview = 0, 0
+	for r := range s.requests {
+		if r.webview == webview {
+			r.finish(nil, errBrowserExited)
+		}
+	}
 }
 
 // closeCookieView closes the hidden web view of s once web views of its

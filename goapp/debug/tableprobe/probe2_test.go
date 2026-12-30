@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"dingpan/internal/present"
@@ -42,46 +43,44 @@ func fixtureRows(t *testing.T) []present.Row {
 
 // —— 与 theme.go 同款的颜色口径（theme.go 不许我改，这里抄一份做对照） ——
 
-func hexC(s string) ui.Color {
+func hexC(s string) style.Color {
 	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(s, "#"), "0x"))
 	if len(s) != 6 {
-		return ui.RGB(0xD8, 0xDE, 0xE9)
+		return style.RGB(0xD8, 0xDE, 0xE9)
 	}
 	var v uint64
 	fmt.Sscanf(s, "%x", &v)
-	return ui.RGB(byte(v>>16), byte(v>>8), byte(v))
+	return style.RGB(byte(v>>16), byte(v>>8), byte(v))
 }
 
-func colorOfClass(class string, c *ui.Context) ui.Color {
-	t := c.Theme()
+func colorOfClass(class string) style.Color {
 	switch {
 	case strings.Contains(class, "up"):
 		return hexC("#e0483f")
 	case strings.Contains(class, "down"):
 		return hexC("#1fa860")
 	case strings.Contains(class, "dim"), strings.Contains(class, "muted"):
-		return t.TextMuted
+		return style.Palette.TextMuted
 	}
-	return t.Text
+	return style.Palette.Text
 }
 
-func badgeOf(mark string, c *ui.Context) ui.Color {
-	t := c.Theme()
+func badgeOf(mark string) style.Color {
 	switch mark {
 	case "sealed":
 		return hexC("#e0483f")
 	case "touch":
 		return hexC("#e5a13c")
 	case "!":
-		return t.Danger
+		return style.Palette.Danger
 	}
-	return ui.RGBA(0x8A, 0x90, 0x99, 0.18)
+	return style.RGBA(0x8A, 0x90, 0x99, 0.18)
 }
 
 const monoFont = "Consolas"
 
 // tableLikeGrid 照 internal/uiapp/grid.go::drawTable 的写法（ListState 装配 + 列映射 + Grow）。
-func tableLikeGrid(c *ui.Context, g *present.Grid, s *st, rows []present.Row, painted *int) {
+func tableLikeGrid(g *present.Grid, s *st, rows []present.Row, painted *int) {
 	cols := make([]ui.TableColumn, 0, len(g.Cols))
 	for _, col := range g.Cols {
 		cols = append(cols, ui.TableColumn{
@@ -92,43 +91,38 @@ func tableLikeGrid(c *ui.Context, g *present.Grid, s *st, rows []present.Row, pa
 			Sortable: true,
 		})
 	}
-	s.ls.Sort = &s.sortO
-	s.ls.Selected = &s.lastSel
-	s.ls.RowHeight = 20
-	s.ls.Key = func(row int) any {
-		if row >= 0 && row < len(rows) {
-			return g.KeyOf(rows[row])
-		}
-		return row
-	}
-	el := ui.Table(c, &s.ls, cols, len(rows), func(row, col int) {
+	el := ui.Table(rows, g.KeyOf, cols, func(row present.Row, col int) {
 		*painted++
-		drawCellLikeGrid(c, g, rows[row], g.Cols[col], new(string))
+		drawCellLikeGrid(g, row, g.Cols[col], new(string))
 	})
-	el.Grow(1)
+
+	s.ls = el.Sort(ui.NewSignal(ui.SortOrder{})).Select(ui.NewSignal("")).RowHeight(20).Style(style.Grow(1)).Rows
 }
 
 // drawCellLikeGrid 照 internal/uiapp/grid.go::drawCell 的写法画一格。
-func drawCellLikeGrid(c *ui.Context, g *present.Grid, row present.Row, col present.Col, cell *string) {
+func drawCellLikeGrid(g *present.Grid, row present.Row, col present.Col, cell *string) {
 	cl := g.Cell(col, row)
 	if cl.Empty {
 		return
 	}
 	*cell = cl.Text
-	color := colorOfClass(cl.Class, c)
+	color := colorOfClass(cl.Class)
 	mono := strings.Contains(cl.Class, "mono")
+
 	if cl.Mark != "" {
-		box := ui.Box(c).Padding(1, 3).Radius(3).Background(badgeOf(cl.Mark, c))
-		box.Children(func() { textOf(c, cl, color, mono) })
+
+		box := ui.Box().Style(style.Padding(1, 3), style.Radius(3), style.Background(badgeOf(cl.Mark)))
+		box.Children(func() { textOf(cl, color, mono) })
 		return
 	}
-	textOf(c, cl, color, mono)
+	textOf(cl, color, mono)
 }
 
-func textOf(c *ui.Context, cl present.Cell, color ui.Color, mono bool) {
-	txt := ui.Text(c, cl.Text).SingleLine().TextColor(color)
+func textOf(cl present.Cell, color style.Color, mono bool) {
+	txt := ui.Text(cl.Text).Style(style.SingleLine(true), style.TextColor(color))
 	if mono {
-		txt.Font(monoFont)
+
+		txt.Style(style.Font(monoFont))
 	}
 	if cl.Title != "" {
 		txt.Tooltip(cl.Title)
@@ -139,47 +133,53 @@ func textOf(c *ui.Context, cl present.Cell, color ui.Color, mono bool) {
 func TestProbeFixtureFrames(t *testing.T) {
 	rows := fixtureRows(t)
 	g := present.NewGrid(present.RowColumns(), "code")
-	s := &st{lastSel: -1, ls: ui.ListState{RowHeight: 20}}
 
-	nRows := 0
+	s := &st{}
+
+	nRows := ui.NewSignal(0)
 	painted := 0
 	firstText := ""
 	frame := 0
 
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := ui.NewTester(func() {
 		frame++
-		th := c.Theme()
-		ui.Column(c).Fill().Gap(0).Background(th.Background).Children(func() {
-			ui.Row(c).Gap(6).Padding(8, 6).Children(func() {
+
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0), style.Background(style.Palette.Background)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Padding(8, 6)).Children(func() {
 				for i, name := range []string{"涨停列表", "晋级率曲线", "板块热度", "板块走势", "周期相位", "辨识度·信号", "情绪温度", "事件流", "日志"} {
 					if i == 0 {
-						ui.PrimaryButton(c, name)
+						ui.PrimaryButton(name)
 					} else {
-						ui.Button(c, name)
+						ui.Button(name)
 					}
 				}
 			})
-			ui.Row(c).Grow(1).Gap(0).AlignItems(ui.Stretch).Children(func() {
-				if nRows == 0 {
-					ui.Text(c, "没有行：扫描没启动").TextColor(th.TextMuted).Padding(10, 8)
-					return
-				}
-				tableGoapp(c, g, s, rows[:nRows], &painted)
-				ui.Column(c).Width(520).Gap(8).Padding(6).Children(func() {
-					ui.Text(c, "点一行看详情（选中后右侧图表跟着走）").TextColor(th.Text).FontSize(11)
-					ui.Box(c).Height(230).Grow(0).Background(hexC("#14171B"))
-					ui.Box(c).Grow(1).Background(hexC("#14171B"))
+			ui.Row().Style(style.Grow(1), style.Gap(0), style.Align(style.Stretch)).Children(func() {
+				ui.Dynamic(func() {
+					if nRows.Get() == 0 {
+						ui.Text("没有行：扫描没启动").Style(style.TextColor(style.Palette.TextMuted), style.Padding(10, 8))
+						return
+					}
+					tableGoapp(g, s, rows[:nRows.Get()], &painted)
+					ui.Column().Style(style.Width(520), style.Gap(8), style.Padding(6)).Children(func() {
+						ui.Text("点一行看详情（选中后右侧图表跟着走）").Style(style.TextColor(style.Palette.Text), style.FontSize(11))
+
+						ui.Box().Style(style.Height(230), style.Grow(0), style.Background(hexC("#14171B")))
+
+						ui.Box().Style(style.Grow(1), style.Background(hexC("#14171B")))
+					})
 				})
 			})
-			ui.Row(c).Gap(10).Padding(6, 6).Background(th.Surface).Children(func() {
-				ui.Text(c, "搜索").TextColor(th.TextMuted).FontSize(11)
+			ui.Row().Style(style.Gap(10), style.Padding(6, 6), style.Background(style.Palette.Surface)).Children(func() {
+				ui.Text("搜索").Style(style.TextColor(style.Palette.TextMuted), style.FontSize(11))
 				var q string
-				ui.SearchField(c, &q)
-				ui.Button(c, "停止扫描")
+
+				ui.SearchField(ui.NewSignal(q))
+				ui.Button("停止扫描")
 			})
-			ui.Row(c).Gap(14).Padding(6, 8).Background(th.Surface).Children(func() {
+			ui.Row().Style(style.Gap(14), style.Padding(6, 8), style.Background(style.Palette.Surface)).Children(func() {
 				for _, b := range []string{"站点 116.128.203.70:7709", "日期 20261130", "行 241"} {
-					ui.Text(c, b).FontSize(11)
+					ui.Text(b).Style(style.FontSize(11))
 				}
 			})
 		})
@@ -187,17 +187,22 @@ func TestProbeFixtureFrames(t *testing.T) {
 
 	for i := 0; i < 6; i++ {
 		if i >= 2 {
-			nRows = len(rows)
+			nRows.Set(len(rows))
 			if g.Count() == 0 {
 				g.SetAll(rows)
 			}
 		}
 		painted = 0
 		tt.Frame()
-		first, last := s.ls.Visible()
-		t.Logf("帧=%d 模型行=%d 可见行=%d..%d 本帧格子=%d", i+1, nRows, first, last, painted)
+		first, last := 0, -1
+		if s.ls != nil {
+			first, last = s.ls.Visible()
+		}
+		t.Logf("帧=%d 模型行=%d 可见行=%d..%d 本帧格子=%d", i+1, nRows.Peek(), first, last, painted)
 		if i == 5 {
-			_, last = s.ls.Visible()
+			if s.ls == nil || last < first || frame != 1 {
+				t.Fatal("更新数据后表格未挂载或窗口被重建")
+			}
 			for _, tx := range tt.Texts() {
 				if strings.Contains(tx, "60") && len(tx) >= 6 {
 					firstText = tx

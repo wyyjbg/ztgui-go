@@ -8,6 +8,15 @@ git.sr.ht/~jackmordaunt/go-toast/v2/wintoast
 # github.com/bep/debounce v1.2.1
 ## explicit
 github.com/bep/debounce
+# github.com/cloudflare/circl v1.6.2
+## explicit; go 1.22.0
+github.com/cloudflare/circl/internal/conv
+github.com/cloudflare/circl/internal/sha3
+github.com/cloudflare/circl/sign
+github.com/cloudflare/circl/sign/slhdsa
+github.com/cloudflare/circl/simd/keccakf1600
+github.com/cloudflare/circl/xof
+github.com/cloudflare/circl/xof/k12
 # github.com/ebitengine/purego v0.11.1
 ## explicit; go 1.25.0
 github.com/ebitengine/purego
@@ -15,12 +24,14 @@ github.com/ebitengine/purego/internal/cgo
 github.com/ebitengine/purego/internal/fakecgo
 github.com/ebitengine/purego/internal/strings
 github.com/ebitengine/purego/objc
-# github.com/egoist/mygo v0.10.0
+# github.com/egoist/mygo v1.0.0-beta.19
 ## explicit; go 1.27.3
 github.com/egoist/mygo
 github.com/egoist/mygo/i18n
 github.com/egoist/mygo/internal/accelerator
+github.com/egoist/mygo/internal/appbackend
 github.com/egoist/mygo/internal/bridge
+github.com/egoist/mygo/internal/civil
 github.com/egoist/mygo/internal/contentrules
 github.com/egoist/mygo/internal/darwin
 github.com/egoist/mygo/internal/gamut
@@ -29,38 +40,54 @@ github.com/egoist/mygo/internal/gpu/d3d11
 github.com/egoist/mygo/internal/gpu/d3d11/device
 github.com/egoist/mygo/internal/gpu/gl
 github.com/egoist/mygo/internal/gpu/metal
+github.com/egoist/mygo/internal/gpu/vulkan
+github.com/egoist/mygo/internal/gridlayout
 github.com/egoist/mygo/internal/i18nlink
 github.com/egoist/mygo/internal/imagesrc
 github.com/egoist/mygo/internal/inotify
+github.com/egoist/mygo/internal/jsexpr
 github.com/egoist/mygo/internal/keepstate
 github.com/egoist/mygo/internal/kqueue
 github.com/egoist/mygo/internal/l10n
 github.com/egoist/mygo/internal/linux
-github.com/egoist/mygo/internal/media
 github.com/egoist/mygo/internal/menuicon
 github.com/egoist/mygo/internal/mobile
+github.com/egoist/mygo/internal/mobile/share
 github.com/egoist/mygo/internal/mobile/wire
 github.com/egoist/mygo/internal/nativehost
 github.com/egoist/mygo/internal/pacing
 github.com/egoist/mygo/internal/platform
+github.com/egoist/mygo/internal/publicsuffix
 github.com/egoist/mygo/internal/raster
+github.com/egoist/mygo/internal/reactive
 github.com/egoist/mygo/internal/rope
 github.com/egoist/mygo/internal/scene
 github.com/egoist/mygo/internal/schemehost
+github.com/egoist/mygo/internal/schemeserve
 github.com/egoist/mygo/internal/schemestream
+github.com/egoist/mygo/internal/sessionproxy
+github.com/egoist/mygo/internal/styleattr
 github.com/egoist/mygo/internal/surface
 github.com/egoist/mygo/internal/svg
 github.com/egoist/mygo/internal/text
+github.com/egoist/mygo/internal/texture
 github.com/egoist/mygo/internal/tsgen
+github.com/egoist/mygo/internal/uihook
 github.com/egoist/mygo/internal/unsupported
 github.com/egoist/mygo/internal/update
+github.com/egoist/mygo/internal/update/pq
+github.com/egoist/mygo/internal/update/version
+github.com/egoist/mygo/internal/updatehttp
 github.com/egoist/mygo/internal/vec
+github.com/egoist/mygo/internal/videobridge
 github.com/egoist/mygo/internal/viewhost
 github.com/egoist/mygo/internal/watchdriver
 github.com/egoist/mygo/internal/web
 github.com/egoist/mygo/internal/webview2
+github.com/egoist/mygo/internal/widecolor
 github.com/egoist/mygo/internal/windows
 github.com/egoist/mygo/netproxy
+github.com/egoist/mygo/style
 github.com/egoist/mygo/transfer
 github.com/egoist/mygo/ui
 # github.com/go-ole/go-ole v1.3.0
@@ -199,14 +226,15 @@ github.com/wailsapp/wails/v2/pkg/runtime
 ## explicit; go 1.26.0
 golang.org/x/crypto/acme
 golang.org/x/crypto/acme/autocert
+golang.org/x/crypto/blake2b
+golang.org/x/crypto/blake2s
+golang.org/x/crypto/cryptobyte
+golang.org/x/crypto/cryptobyte/asn1
+golang.org/x/crypto/sha3
 # golang.org/x/image v0.46.0
 ## explicit; go 1.26.0
-golang.org/x/image/bmp
-golang.org/x/image/internal/safemath
-golang.org/x/image/riff
-golang.org/x/image/vp8
-golang.org/x/image/vp8l
-golang.org/x/image/webp
+golang.org/x/image/draw
+golang.org/x/image/math/f64
 # golang.org/x/net v0.59.0
 ## explicit; go 1.26.0
 golang.org/x/net/html
@@ -218,9 +246,9 @@ golang.org/x/net/http2/hpack
 golang.org/x/net/idna
 golang.org/x/net/internal/httpcommon
 golang.org/x/net/internal/httpsfv
-golang.org/x/net/publicsuffix
-# golang.org/x/sys v0.48.0
+# golang.org/x/sys v0.50.0
 ## explicit; go 1.26.0
+golang.org/x/sys/cpu
 golang.org/x/sys/unix
 golang.org/x/sys/windows
 golang.org/x/sys/windows/registry

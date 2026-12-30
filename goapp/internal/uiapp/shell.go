@@ -1,8 +1,10 @@
 package uiapp
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"reflect"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -12,7 +14,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"dingpan/internal/api"
-	"dingpan/internal/present"
 	"dingpan/internal/push"
 )
 
@@ -34,25 +35,27 @@ type Shell struct {
 
 // uiRuntime：一次运行期会话（view 树 + 窗口 + 工作线程）。
 type uiRuntime struct {
-	m     *Model
-	shell *Shell
-	win   *mygo.Window
+	viewContext atomic.Pointer[ui.Context]
+	cellsBuilt  int
+	m           *Model
+	shell       *Shell
+	win         *mygo.Window
 
 	// 事件累计（worker 收 → Update 里并进 Model）：**两个 goroutine 都碰，必须上锁**（pendMu）
 	pendMu        sync.Mutex
 	pendingLogs   []logLine
 	pendingEvents []map[string]any
 
-	frames  int
+	mounts  int
 	startAt time.Time
 
-	footLeft string // 页脚左段：首帧前「未连接」，首帧后「窗口就绪」（旧口 §2.4）
-
-	cellsPainted  int // 本帧画过的单元格数（渲染自证，见 grid.go 的日志）
-	cellSeen      bool
-	f5Held        bool          // F5 是「按住」不是「按下」，自己找上升沿（见 view.go）
-	timeoutLogged bool          // 取数计划超时的日志只响一次（窗口不可见时每拍都会超时）
-	force         chan struct{} // 踢取数泵立刻跑一拍（容量 1，非阻塞投递）
+	footLeft    string // 页脚左段：首帧前「未连接」，首帧后「窗口就绪」（旧口 §2.4）
+	ctx         context.Context
+	cancel      context.CancelFunc
+	workers     sync.WaitGroup
+	charts      chan roundPlan
+	latestChart atomic.Uint64
+	force       chan struct{} // 踢取数泵立刻跑一拍（容量 1，非阻塞投递）
 	// 重请求的 in-flight 闸门（0/1，走 atomic 不走布尔）：周期快照与概念走势各自最多一个在跑。
 	// 为什么不是布尔：泵 goroutine、取数 goroutine 都会读写，布尔就是数据竞争。
 	cycleBusy  int32
@@ -92,6 +95,9 @@ func (s *Shell) Run() (err error) {
 		footLeft: "未连接", // 旧口 #status 初始文案（index.html:34）
 		force:    make(chan struct{}, 1),
 	}
+	u.ctx, u.cancel = context.WithCancel(context.Background())
+	u.charts = make(chan roundPlan, 1)
+	defer u.shutdown()
 	if s.StartTab != "" {
 		// 在建窗之前落页签：取数泵按页签决定取哪些数据，晚一步就白等一拍。
 		// 找不到时 setTabByName 自己会记日志（把整张页签表打出来）。
@@ -115,8 +121,9 @@ func (s *Shell) Run() (err error) {
 		})
 		u.win = w
 		log.Printf("MyGo：窗口已创建（渲染后端等到第一帧由 Painter.Accelerated() 判定）")
+		u.startPump()
 		if s.StartScan {
-			go func() {
+			u.workers.Go(func() {
 				defer func() {
 					if r := recover(); r != nil {
 						log.Printf("启动扫描 panic：%v", r)
@@ -128,214 +135,226 @@ func (s *Shell) Run() (err error) {
 				} else {
 					log.Printf("扫描循环已启动")
 				}
-			}()
+				u.requestRefresh()
+			})
 		}
-		u.startPump()
 	})
 	if e := mygo.App.Run(); e != nil {
 		log.Printf("mygo.App.Run 返回错误：%v", e)
 		// **退出要留一行**（不管是不是错误）：现场两次「窗口没了」，日志里连
 		// 「是用户关的还是进程没了」都分不开（GUI 版没有控制台，Go 的 fatal error 只能写到
 		// 看不见的 stderr，比如并发写 map 那种不可 recover 的崩法）。有这一行，缺这一行就是外力结束。
-		log.Printf("界面已退出：开机至今 %s，帧=%d，最后页签=%s",
-			time.Since(u.startAt).Round(time.Second), u.frames, lastTabName(u.m))
+		log.Printf("界面已退出：开机至今 %s，视图挂载=%d，最后页签=%s",
+			time.Since(u.startAt).Round(time.Second), u.mounts, lastTabName(u.m))
 		return e
 	}
-	log.Printf("界面已退出：开机至今 %s，帧=%d，最后页签=%s",
-		time.Since(u.startAt).Round(time.Second), u.frames, lastTabName(u.m))
+	log.Printf("界面已退出：开机至今 %s，视图挂载=%d，最后页签=%s",
+		time.Since(u.startAt).Round(time.Second), u.mounts, lastTabName(u.m))
 	return nil
 }
 
-// startPump 起两条 goroutine：
-//   - 事件泵：订阅 push.Hub（log:line / alert:seal / status / rows:* 都只标脏，不在泵里改 Model）
-//   - 取数泵：按节拍调 App.*（**在工作线程**），把结果通过 win.Update 挪回 UI 线程落地
-//
-// 为什么不用 rows:delta 的 order/upsert 直接喂表格：MyGo 是「每帧重建 view」的模型，
-// 增量 diff 的收益在 DOM 那边，这里增量只会带来「漏一次事件就永久错位」这类难查的病。
-// 所以表格走**每拍取快照 + present 重排**，而事件流/日志走事件累积（那两类本来就是流）。
-// 这条与 Wails 口的差别写进 docs，别当 bug 找。
-func (u *uiRuntime) startPump() {
-	sub := u.shell.Hub.Subscribe(8192)
+func (u *uiRuntime) shutdown() {
+	u.cancel()
+	done := make(chan struct{})
 	go func() {
-		defer sub.Close()
-		for ev := range sub.C() {
-			switch ev.Name {
-			case "log:line":
-				if m, ok := ev.Payload.(map[string]any); ok {
-					u.appendLog(logLine{
-						TS:    fmt.Sprint(m["ts"]),
-						Level: fmt.Sprint(m["level"]),
-						Text:  fmt.Sprint(m["text"]),
-					})
-				}
-			case "alert:seal", "pool:meta":
-				if m, ok := ev.Payload.(map[string]any); ok {
-					u.appendEvent(m)
-				}
-			case "status", "rows:full", "rows:delta":
-				// 不靠事件驱动重绘：取数泵每拍都会取快照（见 startPump 的说明），
-				// 事件在这里只用来「知道有事发生」，不进 Model（避免跨线程改状态）。
-			}
-		}
+		u.shell.App.Shutdown(context.Background())
+		u.workers.Wait()
+		close(done)
 	}()
-
-	go func() {
-		tkr := time.NewTicker(u.shell.Interval)
-		defer tkr.Stop()
-		for {
-			// u.force：F5（或以后任何「立刻刷一次」）踢一拍，不等节拍。
-			select {
-			case <-tkr.C:
-				u.fetchRound()
-			case <-u.force:
-				u.fetchRound()
-			}
-		}
-	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		log.Print("关闭超时，仍有后台请求未结束")
+	}
 }
 
-// fetchRound 一拍：**UI 线程算计划 → worker 取数 → UI 线程落地 → 请重绘**。
-// 三段各归各的线程（为什么必须这么切，见 state.go::roundPlan 上面的注释）。
-// 工作线程里一个 Model 字段都不许直接读，只读本地变量。
-func (u *uiRuntime) fetchRound() {
-	if u.win == nil {
+// 订阅必须先于 StartScan，避免丢掉启动阶段的首次告警。
+func (u *uiRuntime) startPump() {
+	sub := u.shell.Hub.Subscribe(8192)
+	u.workers.Go(func() {
+		defer sub.Close()
+		for {
+			select {
+			case <-u.ctx.Done():
+				return
+			case ev := <-sub.C():
+				u.receive(ev)
+			}
+		}
+	})
+	u.workers.Go(u.chartWorker)
+	u.workers.Go(func() {
+		ticker := time.NewTicker(u.shell.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-u.ctx.Done():
+				return
+			case <-ticker.C:
+			case <-u.force:
+			}
+			if u.ctx.Err() != nil {
+				return
+			}
+			u.fetchRound()
+		}
+	})
+}
+
+func (u *uiRuntime) receive(ev push.Event) {
+	m, ok := ev.Payload.(map[string]any)
+	if !ok {
 		return
 	}
-	now := time.Now()
-	p := u.planOnUI(now)
-
-	// —— 以下在工作线程：只调 App.*，只碰本地变量 ——
-	status := u.shell.App.Status()
-	rows := u.shell.App.Rows()
-	if rows == nil {
-		rows = []map[string]any{}
+	switch ev.Name {
+	case "log:line":
+		u.appendLog(logLine{fmt.Sprint(m["ts"]), fmt.Sprint(m["level"]), fmt.Sprint(m["text"])})
+	case "alert:seal":
+		u.appendEvent(m)
 	}
+}
+
+// 取数计划和结果提交都在 UI 线程执行。挂载后用 Post，只唤醒订阅了变更的区域。
+func (u *uiRuntime) onUI(fn func() bool) {
+	if u.ctx.Err() != nil {
+		return
+	}
+	// 等待计划生成后再发起请求，窗口销毁时取消等待。
+	done := make(chan struct{})
+	var post func(func())
+	if c := u.viewContext.Load(); c != nil {
+		post = c.Post
+	} else {
+		post = u.win.Update
+	}
+	post(func() {
+		defer close(done)
+		if u.ctx.Err() == nil && fn() {
+			u.m.changed.footer.Notify()
+		}
+	})
+	select {
+	case <-done:
+	case <-u.ctx.Done():
+	}
+}
+
+func (u *uiRuntime) fetchRound() {
+	now := time.Now()
+	var version uint64
+	var p roundPlan
+	u.onUI(func() bool {
+		m := u.m
+		version = m.marketVersion
+		p = m.buildPlan(now)
+		if p.chartKind != "" {
+			u.queueChart(p)
+		}
+		if p.trend {
+			p.trend = atomic.CompareAndSwapInt32(&u.trendBusy, 0, 1)
+			m.trendForce = !p.trend
+		}
+		return false
+	})
+	if u.ctx.Err() != nil {
+		return
+	}
+	app := u.shell.App
+	if p.cycle && atomic.CompareAndSwapInt32(&u.cycleBusy, 0, 1) {
+		u.workers.Go(func() {
+			defer atomic.StoreInt32(&u.cycleBusy, 0)
+			if p.previewAvg {
+				if avg := api.NativeAverage(app); len(avg) > 0 {
+					u.onUI(func() bool {
+						if u.m.cycle != nil {
+							return false
+						}
+						u.m.cycle = map[string]any{"avg": avg}
+						u.m.changed.cycle.Notify()
+						return lastTabName(u.m) == tabTemp
+					})
+				}
+			}
+			snap := api.NativeCycle(app, p.cycleDays)
+			u.onUI(func() bool {
+				m := u.m
+				m.cycleTriedAt = time.Now()
+				if snap == nil || reflect.DeepEqual(snap, m.cycle) {
+					return false
+				}
+				m.applyCycle(snap, m.cycleTriedAt)
+				m.bits = u.presentBits(m.status, m.grid.Visible())
+				m.changed.header.Notify()
+				return true
+			})
+		})
+	}
+	if p.trend {
+		u.workers.Go(func() {
+			list := app.BlockTrend(p.trendDays, p.trendSrc, p.trendOnline)
+			u.onUI(func() bool {
+				atomic.StoreInt32(&u.trendBusy, 0)
+				if p.trendSeq != u.m.trendSeq || u.m.trendForce {
+					u.requestRefresh()
+					return false
+				}
+				u.m.trendTriedAt = time.Now()
+				if len(list) == 0 && p.trendOnline {
+					// 空响应不能锁死热度指纹。下个周期即使榜单没变也要重试。
+					u.m.trendGate.Set = false
+					u.m.trendGate.CheckAt = u.m.trendTriedAt
+					if u.m.trendGrid.Visible() > 0 {
+						u.m.trendNote = "本次未取到板块走势，保留上次结果，稍后重试"
+						u.m.changed.trend.Notify()
+						return lastTabName(u.m) == tabTrend
+					}
+				}
+				if list == nil {
+					return false
+				}
+				u.applyTrend(list, u.m.trendTriedAt)
+				return lastTabName(u.m) == tabTrend
+			})
+		})
+	}
+	status, rows, next := api.MarketSince(app, version)
 	var promo map[string]any
 	var curve []map[string]any
 	if p.promo {
-		promo = u.shell.App.Promotion()
-		if pc := u.shell.App.PromoCurve(); pc != nil {
-			// 不直接断言 []map[string]any：这里真回来的是 []engine.PromoPoint（见 adapt.go）。
+		promo = app.Promotion()
+		if pc := app.PromoCurve(); pc != nil {
 			curve = anyMaps(pc["points"])
 		}
 	}
-	// 周期快照与概念走势是**重请求**（周期一次 20 日 ≈271 个请求，冷缓存要一两分钟；
-	// 走势回看 100 日也不轻）。它们绝不能挂在每拍取数泵的主干上：实测冷启动时一次慢取数
-	// 把状态条、涨停表、晋级率全饿死 —— 4 分钟里表格一直 0 行，界面看着像「没数据」。
-	// 所以这两条各自起 goroutine + in-flight 闸门（同一时刻最多一个在跑），
-	// 结果照样回 UI 线程落地（规矩②：改 Model 只在 win.Update 里）。
-	if p.cycle && atomic.CompareAndSwapInt32(&u.cycleBusy, 0, 1) {
-		go func(days int) {
-			defer atomic.StoreInt32(&u.cycleBusy, 0)
-			started := time.Now()
-			// 开跑也记一条：没有这条，「还在算」与「根本没开始算」在现场完全分不开
-			// （冷缓存一次周期取数在盘后实测过 8 分钟没回，界面只有「还没取到」一句话）。
-			// 2026-12-01 之后这句不再是警告而是事实核对：板块日K 与涨停池都落了盘，
-			// 热缓存一趟 0.5 秒、269 个概念 0 个请求；只有**第一次**启动才是那 271 个请求。
-			log.Printf("周期快照取数：开始（days=%d；冷缓存约 271 个请求、热缓存基本 0 个）", days)
-			snap := u.shell.App.CycleSnapshot(days, 0)
-			at := time.Now()
-			// 自证：一次周期取数到底取回没有、几行、多久 —— 这条是「相位/辨识度/温度三页空白」
-			// 唯一的现场证据（271 个请求的慢取数没有别的日志）。
-			log.Printf("周期快照取数：days=%d 耗时=%s 返回=%v 行数=%d",
-				days, at.Sub(started).Round(100*time.Millisecond), snap != nil, len(anyMaps(mapVal(snap, "rows"))))
-			// **成没成都记 cycleTriedAt**：没取到也要占一个 TTL 窗口，
-			// 否则「站点抽风」= 每拍 271 个请求。取到的那份才落到三个页签。
-			u.win.Update(func() {
-				u.m.cycleTriedAt = at
-				if snap != nil {
-					u.m.applyCycle(snap, at) // 一份快照喂相位表 / 辨识度 / 情绪温度
-				}
-			})
-			u.win.Invalidate()
-		}(p.cycleDays)
-	}
-
-	var hot map[string][]map[string]any
+	hot := make(map[string][]map[string]any, len(p.hotKinds))
 	for _, kind := range p.hotKinds {
-		list := u.shell.App.HotBlocks(kind)
-		if list == nil {
-			continue
-		}
-		if hot == nil {
-			hot = map[string][]map[string]any{}
-		}
-		hot[kind] = list
-	}
-
-	if p.trend && atomic.CompareAndSwapInt32(&u.trendBusy, 0, 1) {
-		go func(days int, src string, online bool) {
-			defer atomic.StoreInt32(&u.trendBusy, 0)
-			list := u.shell.App.BlockTrend(days, src, online)
-			at := time.Now()
-			u.win.Update(func() {
-				u.m.trendTriedAt = at
-				if list != nil {
-					u.applyTrend(list, at)
-				}
-			})
-			u.win.Invalidate()
-		}(p.trendDays, p.trendSrc, p.trendOnline)
-	}
-	var minute, kline map[string]any
-	switch p.chartKind {
-	case "stock":
-		if p.chartMin {
-			minute = u.shell.App.ChartMinute(p.chartMkt, p.chartCode, 0)
-			if minute == nil {
-				log.Printf("个股分时取不到：%s", p.chartCode)
-			}
-		}
-		if p.chartDay {
-			kline = u.shell.App.ChartDay(p.chartMkt, p.chartCode, p.chartBars)
-		}
-	case "block":
-		if p.chartMin {
-			// kind 决定去概念/风格/行业哪张表找指数码（880xxx / 880xxx / 881xxx）：
-			// 只按名字取的话，「聚氨酯」这类同名行业行会拿到概念档那份分时。
-			minute = u.shell.App.BlockMinute(p.chartBlock, 0, p.chartBlockKind)
-			if minute == nil {
-				// 取不到是常态（那 3 个没有指数码的风格板块、站点不给分时）：打成日志，别在界面上留个空白当谜。
-				log.Printf("板块分时取不到：kind=%s %s", present.KindLabel(p.chartBlockKind), p.chartBlock)
-			}
-		}
-		if p.chartDay {
-			kline = u.shell.App.ChartDay(present.MarketOf(p.chartIdx), p.chartIdx, p.chartBars)
+		if list := app.HotBlocks(kind); list != nil {
+			hot[kind] = list
 		}
 	}
-
-	u.win.Update(func() {
-		// —— 以下全在 UI 线程：改 Model、改 Grid，与 view 串行 ——
+	u.onUI(func() bool {
 		m := u.m
-		m.status = status
-		m.raw = rows
-		// 每拍取快照整表重排：MyGo 是每帧重建 view 的模型，DOM 那套增量 diff 在这里没有收益，
-		// 反而会带来「漏一个事件就永久错位」这类难查的病（与 Wails 口的差别，写进 docs）。
-		m.grid.SetAll(rows)
-		// 首轮自动选第一行（旧口 maybeAutoSelect，app.js:521-526）：不然右侧两张图要等用户点一下才有内容。
-		m.autoSelectFirst()
-		m.bits = u.presentBits(status, m.grid.Visible())
+		dirty := u.applyMarket(status, rows, next)
 		if promo != nil {
-			m.promo = promo
-			m.curve = curve
-			m.promoTx = u.presentPromoText(promo, curve)
+			tx := u.presentPromoText(promo, curve)
+			if !reflect.DeepEqual(m.promoTx, tx) || !reflect.DeepEqual(m.promo, promo) || !reflect.DeepEqual(m.curve, curve) {
+				m.promo, m.curve, m.promoTx = promo, curve, tx
+				m.changed.promo.Notify()
+				dirty = dirty || lastTabName(m) == tabRow || lastTabName(m) == tabPromo
+			}
 		}
-		if hot != nil {
-			// 按**请求顺序**落地，不用 map 遍历序：`hotKindFetched` 取最后一档的话，
-			// 一次计划里有几档时就可能记下没显示的那档，下一拍看起来「档位没变」又不重取。
-			for _, kind := range hotKinds {
-				list, ok := hot[kind]
-				if !ok {
-					continue
-				}
+		for kind, list := range hot {
+			if !reflect.DeepEqual(m.hotByKind[kind], list) {
 				m.hotByKind[kind] = list
 				if kind == m.hotKind {
 					m.hotGrid.SetAll(list)
-					// 落地自证（照周期快照那条的写法），只打**当前显示这一档**：
-					// 三档每 60 秒各打一行会把日志页刷爆，而现场要看的正是屏上那档。
-					log.Printf("热度榜落地：档=%s %d 行", present.KindLabel(kind), len(list))
+					m.syncList("hot")
+					dirty = dirty || lastTabName(m) == tabHot
 				}
+			}
+			if kind == m.hotKind {
 				m.hotAt, m.hotKindFetched = now, kind
+				m.changed.hot.Notify()
 			}
 		}
 		logs, events := u.takePending()
@@ -343,49 +362,51 @@ func (u *uiRuntime) fetchRound() {
 			m.logs = append(m.logs, logs...)
 			if over := len(m.logs) - logKeep; over > 0 {
 				m.logs = m.logs[over:]
+				m.logOffset += over
 			}
+			m.changed.logs.Notify()
+			dirty = true
 		}
 		if len(events) > 0 {
 			m.events = append(m.events, events...)
 			if over := len(m.events) - eventKeep; over > 0 {
 				m.events = m.events[over:]
 			}
-			// EventRows 的复合主键 __k 里带下标，必须喂**整个**数组（切片喂进去编号会歪，
-			// 这条 Wails 口踩过一次）。
-			if evRows := u.shell.App.EventRows(m.events); evRows != nil {
-				m.eventsGrid.SetAll(evRows)
-			}
+			m.eventsGrid.SetAll(app.EventRows(m.events))
+			m.syncList("event")
+			dirty = true
 		}
-		m.lastFetch = now
-		if p.chartKind != "" {
-			if minute != nil {
-				// 站点不给昨收时从选中行补（没有昨收就没有 0 轴，见 Model.minuteWithPrev）。
-				m.minute = m.minuteWithPrev(minute, p.chartCode)
-			}
-			if kline != nil {
-				m.kline = kline
-			}
-			// 这一拍重取过又取不到：清掉上一只的曲线，别让旧图冒充现状。
-			if p.chartMin && minute == nil {
-				m.minute = nil
-			}
-			if p.chartDay && kline == nil {
-				m.kline = nil
-			}
-			m.markChartFetched(p, now)
+		if dirty {
+			m.lastFetch = now
 		}
-		// 换了选中、但这一行压根没有可取日K 的代码（走势页来源是东财 BKxxxx 的那些概念）：
-		// 上面那段不会跑（没请求），日K 也必须清掉 —— 别拿上一个概念的蜡烛图冒充这一行。
-		if p.chartDayClear {
-			m.kline = nil
-		}
+		return dirty
 	})
-	// **必须显式 Invalidate()**：实测 `win.Update(fn)` 只把 fn 投到主线程跑，
-	// 并不一定产生新帧（9 秒里只跑了 3 帧，界面停在第一帧的样子）。
-	// Invalidate() 是任意 goroutine 安全的（content.go:156-167，内部 CAS 去重成一帧）。
-	if u.win != nil {
-		u.win.Invalidate()
+}
+
+func (u *uiRuntime) applyMarket(status map[string]any, rows []map[string]any, next uint64) bool {
+	m := u.m
+	oldIncomplete := m.status["cand_ok"] == false
+	oldCount := m.grid.Visible()
+	oldTarget := m.target
+	dirty := !reflect.DeepEqual(status, m.status)
+	m.status = status
+	if rows != nil && (next != 0 || !reflect.DeepEqual(rows, m.raw)) {
+		m.raw, m.marketVersion = rows, next
+		m.rebuildRows()
+		dirty = true
 	}
+	if dirty {
+		bits := u.presentBits(status, m.grid.Visible())
+		if !reflect.DeepEqual(bits, m.bits) {
+			m.bits = bits
+			m.changed.header.Notify()
+		}
+		m.syncChartTarget()
+		if m.needCharts {
+			u.requestRefresh()
+		}
+	}
+	return dirty && (lastTabName(m) == tabRow || oldTarget != m.target || oldIncomplete != (status["cand_ok"] == false) || oldCount != m.grid.Visible())
 }
 
 // appendLog / appendEvent 由**事件泵 goroutine** 写，落地由 **UI 线程** 取（takePending）。
@@ -418,52 +439,26 @@ func (u *uiRuntime) takePending() ([]logLine, []map[string]any) {
 	return l, e
 }
 
-// planOnUI 把「算计划」这一小段挪回 UI 线程执行，只把**值快照**带回工作线程。
-// win.Update 是往主线程投递：主线程正在建帧也会排到（一帧几十毫秒量级），所以 3 秒
-// 是极大的余量；真超时（窗口关了 / 主线程卡死）就这一拍什么都不取并记日志，
-// 绝不在工作线程直接读 Model —— 那是数据竞争，也是规矩①的破口。
-func (u *uiRuntime) planOnUI(now time.Time) roundPlan {
-	ch := make(chan roundPlan, 1)
-	u.win.Update(func() { ch <- u.m.buildPlan(now) })
-	select {
-	case p := <-ch:
-		u.timeoutLogged = false
-		return p
-	case <-time.After(3 * time.Second):
-		// 窗口被遮挡/最小化时 MyGo **一帧都不画**，投给主线程的闭包也就迟迟不跑（spike 实测）。
-		// 这一拍只留 status+rows 那两个每拍必备项，页签专属的重取一律不做：
-		// 沿用上一拍的计划看着省事，但闸门没推进（周期那页会变成每秒 271 个请求），那是更坏的行为。
-		if !u.timeoutLogged {
-			log.Printf("取数计划算不出来（UI 线程 3 秒没回话，多半是窗口不可见）：这一拍只取状态与行，页签数据暂停")
-			u.timeoutLogged = true
-		}
-		return roundPlan{}
-	}
-}
-
-// applyTrend 落地一次「概念100日走势」的取数结果：**只在 UI 线程调**（win.Update 里）。
-// TrendView 是纯口径绑定（internal/present，不碰引擎不联网），在 UI 线程调没关系；
-// 真联网的 BlockTrend 已经在工作线程跑完了。
 func (u *uiRuntime) applyTrend(list []map[string]any, at time.Time) {
 	m := u.m
 	if tv := u.shell.App.TrendView(list); tv != nil {
-		if rowsAny, ok := tv["rows"].([]map[string]any); ok {
-			m.trendGrid.SetAll(rowsAny)
+		if rows, ok := tv["rows"].([]map[string]any); ok {
+			m.trendGrid.SetAll(rows)
 		}
 		m.trendNote = fmt.Sprint(tv["note"])
 	}
 	m.trendAt = at
-	m.trendForce = false // force 只在「这一拍真的取了」之后清，别吞掉点击
-	// 走势表也一样：没选中就自动选第一个概念（旧口 app.js:1272），
-	// 否则这页右侧的分时/日K 要等用户点一下才出东西。
-	if g := m.gridOf("trend"); g.SelKey() == "" {
+	m.changed.trend.Notify()
+	g := m.trendGrid
+	if g.Selected() == nil {
+		g.Select("")
 		if rows := g.Rows(); len(rows) > 0 {
-			if k := g.KeyOf(rows[0]); k != "" {
-				g.Select(k)
-				m.needCharts = true
-				m.selKey = ""
-			}
+			g.Select(g.KeyOf(rows[0]))
 		}
+	}
+	m.syncList("trend")
+	if m.syncChartTarget() {
+		u.requestRefresh()
 	}
 }
 
@@ -503,7 +498,7 @@ const (
 	// promoTTL：晋级率摘要+曲线的取数节拍。绑定读的是引擎每轮**发布好的快照**
 	// （不联网、不打站点），所以这一档只管界面多久看一次；2 秒 = 盘中曲线跟着分钟走。
 	promoTTL  = 2 * time.Second
-	logKeep   = 5000 // 模型环形上限（旧口 MAX_LOG=5000；画出来只画尾部若干行）
+	logKeep   = 5000 // 虚拟列表保留上限
 	eventKeep = 5000
 )
 

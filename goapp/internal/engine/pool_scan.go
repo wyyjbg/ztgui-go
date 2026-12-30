@@ -76,7 +76,7 @@ func (m *Engine) poolShard(sh []CodeMkt, dates []string, src Source,
 	}
 	t0 := nowSec()
 	for _, p := range sh {
-		if nowSec()-t0 > wall {
+		if m.poolStop.Load() || nowSec()-t0 > wall {
 			res.meta.Partial = true
 			break
 		}
@@ -198,11 +198,12 @@ func (m *Engine) poolCoveredElsewhere(dates []string, want int) bool {
 
 // calDist 两个日期之间差几个交易日（日历里没有就返回 -1，调用方按"不省"处理）。
 func (m *Engine) calDist(a, b string) int {
-	if len(m.Cal) == 0 {
+	cal := m.CachedCalendar()
+	if len(cal) == 0 {
 		return -1
 	}
 	ia, ib := -1, -1
-	for i, d := range m.Cal {
+	for i, d := range cal {
 		s := strconv.Itoa(d)
 		if s == a {
 			ia = i
@@ -287,6 +288,9 @@ func (m *Engine) scanPool(codes []CodeMkt, dates []string, count, gap, window, t
 		for i := range shards {
 			if len(shards[i]) == 0 {
 				continue
+			}
+			if m.poolStop.Load() {
+				break
 			}
 			src := m.PoolDial()
 			if src == nil { // 拨站失败：这片退回用主会话（宁可串行，别整片不扫）

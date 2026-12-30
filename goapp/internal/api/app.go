@@ -57,6 +57,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.bridgeWg.Add(1)
 	go func() {
 		defer a.bridgeWg.Done()
+		defer sub.Close()
 		// 桥接挂了不能把整个进程带走（EventsEmit 在极端情况下会 panic）。
 		defer func() {
 			if r := recover(); r != nil {
@@ -66,10 +67,8 @@ func (a *App) Startup(ctx context.Context) {
 		for {
 			select {
 			case <-ctx.Done():
-				sub.Close()
 				return
 			case <-a.stopCh:
-				sub.Close()
 				return
 			case ev := <-sub.C():
 				emitUI(ctx, ev.Name, map[string]any{
@@ -91,11 +90,17 @@ func (a *App) Shutdown(ctx context.Context) {
 		if a.stopCh != nil {
 			close(a.stopCh)
 		}
+		a.startMu.Lock()
+		defer a.startMu.Unlock()
+		if a.canc != nil {
+			a.canc()
+			a.canc = nil
+		}
+		a.src.Stop()
+		if c, ok := a.src.(interface{ closeSource() }); ok {
+			c.closeSource()
+		}
 	})
-	if a.canc != nil {
-		a.canc()
-	}
-	a.src.Stop()
 	if !waitTimeout(&a.bridgeWg, 3*time.Second) {
 		log.Printf("api: 推送桥接未在 3s 内退出，继续关闭窗口")
 	}
@@ -120,10 +125,19 @@ func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
 func (a *App) StartScan() string {
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
+	select {
+	case <-a.stopCh:
+		return "程序已退出"
+	default:
+	}
+	if a.canc != nil {
+		return ""
+	}
 	ctx, canc := context.WithCancel(context.Background())
 	a.canc = canc
 	if err := a.src.Start(ctx); err != nil {
 		canc()
+		a.canc = nil
 		return err.Error()
 	}
 	a.hub.Emit("status", a.src.Status())
@@ -137,8 +151,8 @@ func (a *App) StopScan() {
 		a.canc()
 		a.canc = nil
 	}
-	a.startMu.Unlock()
 	a.src.Stop()
+	a.startMu.Unlock()
 	a.hub.Emit("status", a.src.Status())
 }
 

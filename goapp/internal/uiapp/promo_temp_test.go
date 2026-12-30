@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -596,27 +597,27 @@ func TestTempRowMapsFallsBackToCycleSnapshot(t *testing.T) {
 // 任何按「画布局部坐标」写死的 y（旧口 gText(...,18,...) 那种）都会跑到空白带里去 → 下面的
 // TestHeadless* 用 countNearBand 钉住「空白带里一个图元都没有」。
 func curveOnlyTester(u *uiRuntime, w, h int) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			ui.Box(c).Height(140)
-			ui.Box(c).Grow(1).Draw(func(p *ui.Painter, r ui.Rect) { u.paintCurve(p, r) })
+	return ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ui.Box().Style(style.Height(140))
+			ui.Box().Style(style.Grow(1)).Draw(func(p *ui.Painter, r ui.Rect) { u.paintCurve(p, r) })
 		})
-	}, w, h)
+	}, float32(w), float32(h))
 }
 
 func tempOnlyTester(u *uiRuntime, w, h int) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() {
-			ui.Box(c).Height(140)
-			box := ui.Box(c).Grow(1)
-			hx, hy, hover := box.PointerPosition()
-			box.Draw(func(p *ui.Painter, r ui.Rect) { u.paintTemp(p, r, hx, hy, hover) })
+	return ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			ui.Box().Style(style.Height(140))
+			box := ui.Box().Style(style.Grow(1))
+
+			trackChart(box, u.paintTemp)
 		})
-	}, w, h)
+	}, float32(w), float32(h))
 }
 
 // countNearBand 只数 y∈[y0,y1) 这条横带里的像素（用来证明画布没有把图元画到自己上边去）。
-func countNearBand(img *image.RGBA, want ui.Color, tol, y0, y1 int) int {
+func countNearBand(img *image.RGBA, want style.Color, tol, y0, y1 int) int {
 	n := 0
 	for y := y0; y < y1 && y < img.Rect.Dy(); y++ {
 		for x := 0; x < img.Rect.Dx(); x++ {
@@ -674,7 +675,7 @@ func TestHeadlessCurveActuallyPaints(t *testing.T) {
 	// 图元绝不能跑到画布上面那条空白带里（= 用错了局部坐标）
 	for _, probe := range []struct {
 		name string
-		col  ui.Color
+		col  style.Color
 		tol  int
 	}{{"主线", ColPromo, 20}, {"档位线", ColInfo, 16}, {"网格", ColLine, 10}, {"文字", ColDim, 20}} {
 		if got := countNearBand(img, probe.col, probe.tol, 0, 139); got != 0 {
@@ -764,7 +765,7 @@ func TestHeadlessTempActuallyPaints(t *testing.T) {
 	}
 	for _, probe := range []struct {
 		name string
-		col  ui.Color
+		col  style.Color
 		tol  int
 	}{{"温度线", ColPromo, 20}, {"蜡烛阳", ColUp, 16}, {"蜡烛阴", ColDown, 16}, {"网格", ColLine, 10}, {"文字", ColDim, 20}} {
 		if got := countNearBand(img, probe.col, probe.tol, 0, 139); got != 0 {
@@ -825,7 +826,7 @@ func TestHeadlessTempHoverReadoutFollowsPointer(t *testing.T) {
 	u := newTempRuntime()
 	tt := tempOnlyTester(u, 1400, 700)
 	before := tt.Image()
-	tt.Move(700, 300) // 上图（温度）绘图区里（画布从 y=140 起，上图 y∈[174,381]）
+	tt.MoveTo(ui.Point{X: 700, Y: 300}) // 上图（温度）绘图区里（画布从 y=140 起，上图 y∈[174,381]）
 	tt.Frame()
 	after := tt.Image()
 	if n := diffPixels(before, after); n < 200 {
@@ -833,7 +834,7 @@ func TestHeadlessTempHoverReadoutFollowsPointer(t *testing.T) {
 	} else {
 		t.Logf("悬停帧与静止帧相差 %d 个像素（竖线 + 读数框）", n)
 	}
-	tt.Move(10, 695) // 画布外（画布只到 y=700 且左边距之外）
+	tt.MoveTo(ui.Point{X: 10, Y: 695}) // 画布外（画布只到 y=700 且左边距之外）
 	tt.Frame()
 	if n := diffPixels(tt.Image(), after); n < 200 {
 		t.Errorf("指针移出后只差 %d 个像素：读数框没撤掉", n)
@@ -844,8 +845,8 @@ func TestHeadlessTempHoverReadoutFollowsPointer(t *testing.T) {
 // 证明 ui.Box(...).Draw 真的挂进了 view 树（占位盒子那版这里会是 0）。
 func TestHeadlessPromoAndTempViewsWiredCanvas(t *testing.T) {
 	u := newCurveRuntime()
-	promoImg := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { u.promoView(c) })
+	promoImg := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { u.promoView() })
 	}, 1520, 920).Image()
 	promoMain := countNear(promoImg, ColPromo, 20)
 	promoGrid := countNear(promoImg, ColLine, 10)
@@ -857,8 +858,8 @@ func TestHeadlessPromoAndTempViewsWiredCanvas(t *testing.T) {
 	}
 
 	v := newTempRuntime()
-	tempImg := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { v.tempView(c) })
+	tempImg := ui.NewTester(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { v.tempView() })
 	}, 1520, 920).Image()
 	tempGrid := countNear(tempImg, ColLine, 10)
 	tempDown := countNear(tempImg, ColDown, 16)

@@ -61,16 +61,44 @@ type window struct {
 	width, height, scale float64
 	insets               platform.Insets
 	keyboard             float64
+	reserved             platform.Reserved
 	barItems             []platform.BarItem
 	// tabs is the bar of tabs the window is on, in tab tabIndex.
 	tabs     *tabBar
 	tabIndex int
+	// sheet tells that this window is presented as a native sheet, with
+	// sheetDetents resting heights and sheetH hearing of it.
+	sheet        bool
+	sheetDetents int
+	sheetH       platform.SheetHandler
 	// devTools says its developer tools are on, in a development build.
 	devTools bool
 	// parent is the surface's window this one shows under, as a web view in
 	// native UI, and children those it holds.
 	parent   *window
 	children []*window
+	// placed tells that the window has had a place on screen: shown, pushed,
+	// on a tab or presented as a sheet. stack is the last stack its router
+	// told before (SetStack), which the host may have had nowhere to put.
+	placed bool
+	stack  *wire.SetStack
+}
+
+// place follows the window getting its place on screen for the first time:
+// the host hears again of a stack told before, as a router made with the
+// window's content tells it before the window shows. iOS takes its first
+// title then, and the rest once the window has a navigation controller;
+// Android, whose window has no page until it has a place, keeps nothing.
+func (w *window) place() {
+	if w.placed {
+		return
+	}
+	w.placed = true
+	c := w.stack
+	w.stack = nil
+	if c != nil && len(c.Titles) > 0 {
+		w.b.call(c, &wire.SetStackReply{})
+	}
 }
 
 // scriptsOf encodes user scripts as CreateWindow and SetUserScripts take
@@ -108,11 +136,18 @@ func (b *Backend) makeWindow(opts *platform.WindowOptions, h platform.WindowHand
 		ID: w.id, Surface: opts.Surface, OwnScene: opts.OwnScene, Schemes: opts.Schemes, Scripts: src, ScriptFlags: flags,
 		UserAgent: opts.UserAgent, UserAgentSuffix: opts.UserAgentSuffix, Inspectable: opts.DevTools,
 		Autoplay: opts.Autoplay, SwipeNavigation: opts.SwipeNavigation, PinchZoom: opts.PinchZoom,
+		NoBackgroundThrottling: opts.NoBackgroundThrottling, ScrollToContainer: opts.ScrollToContainer,
 		ViewType: viewType, ViewArgs: viewArgs,
+	}
+	if !opts.Surface && viewType == "" {
+		store, err := storeOf(opts.DataStore)
+		if err != nil {
+			return nil, err
+		}
+		c.Store = store
 	}
 	if parent != nil {
 		c.Parent = parent.id
-		parent.children = append(parent.children, w)
 	}
 	if opts.BackgroundColor != nil {
 		c.Background, c.HasBackground = rgba(*opts.BackgroundColor), true
@@ -128,6 +163,11 @@ func (b *Backend) makeWindow(opts *platform.WindowOptions, h platform.WindowHand
 		w.s.handle = uintptr(r.Layer) // iOS's layer; Android's window comes with SurfaceChanged
 	}
 	b.windows[w.id] = w
+	if parent != nil {
+		// Only a window the host made joins its parent's children:
+		// a refused creation leaves nothing to close or retain.
+		parent.children = append(parent.children, w)
+	}
 	if w.zoom != 1 && !opts.Surface {
 		b.call(&wire.SetZoom{ID: w.id, Factor: w.zoom}, nil)
 	}
@@ -220,6 +260,7 @@ func (w *window) SetActiveAppearance(bool)                   {}
 func (w *window) SetWindowButtonsTheme(string)               {}
 func (w *window) SetProgressBar(string, float64)             {}
 func (w *window) FlashFrame(bool)                            {}
+func (w *window) SetAspectRatio(float64)                     {}
 func (w *window) SetSkipTaskbar(bool)                        {}
 func (w *window) SetVisibleOnAllWorkspaces(bool)             {}
 func (w *window) SetIcon([]byte) error                       { return nil }
@@ -246,6 +287,7 @@ func (w *window) Show() {
 	w.b.shown = append(w.b.shown, w)
 	w.visible = true
 	w.b.call(&wire.ShowWindow{ID: w.id}, nil)
+	w.place()
 	w.b.refocus(old)
 }
 
@@ -310,7 +352,7 @@ func (w *window) Close() {
 	}
 	old := w.b.front()
 	w.b.unshow(w)
-	w.closed, w.visible = true, false
+	w.closed, w.visible, w.sheet = true, false, false
 	w.b.call(&wire.CloseWindow{ID: w.id}, nil)
 	delete(w.b.windows, w.id)
 	if w.s != nil {
@@ -329,14 +371,28 @@ func (w *window) resized(e *wire.ResizedEvent) {
 	changed := e.Width != w.width || e.Height != w.height || e.Scale != w.scale
 	w.width, w.height, w.scale = e.Width, e.Height, e.Scale
 	insets := platform.Insets{Top: e.SafeTop, Left: e.SafeLeft, Bottom: e.SafeBottom, Right: e.SafeRight}
-	inset := insets != w.insets || e.Keyboard != w.keyboard
-	w.insets, w.keyboard = insets, e.Keyboard
+	reserved := platform.Reserved{Divisions: rects(e.Divisions), Occlusions: rects(e.Occlusions), VerticalBar: e.VerticalBar}
+	inset := insets != w.insets || e.Keyboard != w.keyboard || !reservedEqual(reserved, w.reserved)
+	w.insets, w.keyboard, w.reserved = insets, e.Keyboard, reserved
 	if w.s != nil {
 		w.s.resized(changed, inset)
 	}
 	if changed {
 		w.h.Resized()
 	}
+}
+
+// rects reads the rectangles of a message, four numbers each.
+func rects(v []float64) []platform.RectF {
+	var r []platform.RectF
+	for i := 0; i+3 < len(v); i += 4 {
+		r = append(r, platform.RectF{X: v[i], Y: v[i+1], W: v[i+2], H: v[i+3]})
+	}
+	return r
+}
+
+func reservedEqual(a, b platform.Reserved) bool {
+	return a.VerticalBar == b.VerticalBar && slices.Equal(a.Divisions, b.Divisions) && slices.Equal(a.Occlusions, b.Occlusions)
 }
 
 // Page.
@@ -406,6 +462,12 @@ func (w *window) GPUProcessID() int    { return 0 }
 func (w *window) IsAudible() bool      { return false }
 func (w *window) SetAudioMuted(m bool) { w.muted = m }
 func (w *window) IsAudioMuted() bool   { return false }
+
+// The phones' web views have no memory target or suspension MyGo reaches.
+func (w *window) SetMemoryTarget(platform.MemoryTarget) {}
+func (w *window) Suspend(cb func(error))                { cb(platform.ErrUnsupported) }
+func (w *window) Resume()                               {}
+func (w *window) IsSuspended() bool                     { return false }
 func (w *window) CaptureState(platform.CaptureKind) platform.CaptureState {
 	return platform.CaptureNone
 }

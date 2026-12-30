@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -82,7 +83,7 @@ func TestPromoCurvePointKeepsTimeField(t *testing.T) {
 }
 
 // countNearBox 只数矩形区里的像素（x/y 都是图像坐标，右/下不开口）。
-func countNearBox(img *image.RGBA, want ui.Color, tol, x0, y0, x1, y1 int) int {
+func countNearBox(img *image.RGBA, want style.Color, tol, x0, y0, x1, y1 int) int {
 	n := 0
 	for y := y0; y < y1 && y < img.Rect.Dy(); y++ {
 		if y < 0 {
@@ -102,7 +103,7 @@ func countNearBox(img *image.RGBA, want ui.Color, tol, x0, y0, x1, y1 int) int {
 }
 
 // lastColNear 矩形区里「还有这个颜色」的最右一列（没有则 -1）。
-func lastColNear(img *image.RGBA, want ui.Color, tol, x0, y0, x1, y1 int) int {
+func lastColNear(img *image.RGBA, want style.Color, tol, x0, y0, x1, y1 int) int {
 	last := -1
 	for x := x0; x < x1 && x < img.Rect.Dx(); x++ {
 		if countNearBox(img, want, tol, x, y0, x+1, y1) > 0 {

@@ -4,6 +4,8 @@ package windows
 
 import (
 	"cmp"
+	"encoding/binary"
+	"log"
 	"math"
 	"slices"
 	"unsafe"
@@ -24,6 +26,29 @@ import (
 // the pointer, as visual hosting has the host do; the web view takes the
 // keyboard as it gets the focus, and tells the cursor its page wants.
 
+// The backing of an embedded web view and the stretch of a resizing window
+// reach the placing of web views (placeEmbedded, WM_SIZE), which every app
+// runs, through functions NewWebView and EmbedView set: only apps with
+// views under a surface link them, as forwardKeys and placeBand do.
+var (
+	placeBackingFn   func(w *window, s *surface, cx, cy float32, at [2]float32, width, height float32, scale [2]float32, radii [4]float32)
+	freeBackingFn    func(w *window)
+	refreshBackingFn func(w *window)
+	stretchWebViews  func(v *window, sx, sy float64)
+)
+
+// webStretch gives how a window's client area resized to nw×nh stretches
+// what its web views' placement, laid out at webW×webH under dpi, shows:
+// none when the area went away (as a minimized window's) or the DPI
+// changed, which places the views anew in its pixels. Sizes between
+// placements all stretch the placed one (PlaceWebViews resets it).
+func webStretch(dpi, webDPI int, webW, webH, nw, nh int32) (sx, sy float64, ok bool) {
+	if nw <= 0 || nh <= 0 || dpi != webDPI || webW <= 0 || webH <= 0 || webW == nw && webH == nh {
+		return 0, 0, false
+	}
+	return float64(nw) / float64(webW), float64(nh) / float64(webH), true
+}
+
 var (
 	procDCompositionCreateDevice2 = systemDLL("dcomp.dll").NewProc("DCompositionCreateDevice2")
 
@@ -32,6 +57,7 @@ var (
 	iidICoreWebView2CompositionController2 = guid("0b6a3d24-49cb-4806-ba20-b5e0734a7b26")
 	iidICoreWebView2CompositionController3 = guid("9570570e-4d76-4361-9ee1-f04d0dbdfb1e")
 	iidICoreWebView2Environment4           = guid("20944379-6dcf-41d6-a0a0-abc0fc50de0d")
+	iidIDXGISwapChain1                     = guid("790a45f7-0d42-4876-983a-0a55cfe6f4aa")
 )
 
 // Vtable indices, from WebView2.h and dcomp.h.
@@ -158,7 +184,13 @@ func place(visual uintptr, x, y, sx, sy float32) {
 // width, height pixels, its corners of radii from the top-left clockwise,
 // or takes the cut away without radii.
 func (w *window) roundCorners(l *webLayer, width, height float32, radii [4]float32) {
-	if radii == [4]float32{} {
+	w.roundCornersXY(l, width, height, radii, radii)
+}
+
+// roundCornersXY cuts w.webVis in its local space with separate x and y corner
+// radii (used when webVis has a non-unit scale, such as an embedded swap chain).
+func (w *window) roundCornersXY(l *webLayer, width, height float32, rx, ry [4]float32) {
+	if rx == [4]float32{} && ry == [4]float32{} {
 		if w.corners != 0 {
 			comCall(w.webVis, dcompVisualSetClipObject, 0)
 			release(w.corners)
@@ -179,9 +211,10 @@ func (w *window) roundCorners(l *webLayer, width, height float32, radii [4]float
 	comCallFloat32(c, rectClipSetRight, width)
 	comCallFloat32(c, rectClipSetBottom, height)
 	// The setters' order goes around by the bottom-left first.
-	for i, r := range [4]float32{radii[0], radii[1], radii[3], radii[2]} {
-		comCallFloat32(c, rectClipSetTopLeftRadius+4*i, r)   // x
-		comCallFloat32(c, rectClipSetTopLeftRadius+4*i+2, r) // y
+	order := [4]int{0, 1, 3, 2}
+	for i, idx := range order {
+		comCallFloat32(c, rectClipSetTopLeftRadius+4*i, rx[idx])   // x
+		comCallFloat32(c, rectClipSetTopLeftRadius+4*i+2, ry[idx]) // y
 	}
 }
 
@@ -198,25 +231,38 @@ func clipVisual(visual uintptr, w, h float32) {
 	comCall(visual, dcompVisualSetClip, uintptr(unsafe.Pointer(&r)))
 }
 
+// ensureWebLayer makes the DirectComposition layer of the surface, the first
+// view shown through it needing one.
+func (s *surface) ensureWebLayer() error {
+	if s.layer != nil {
+		return nil
+	}
+	l, err := newWebLayer(s.hwnd)
+	if err != nil {
+		return err
+	}
+	s.layer = l
+	var c rect
+	procGetClientRect.Call(s.hwnd, uintptr(unsafe.Pointer(&c)))
+	s.webDPI, s.webW, s.webH = s.dpi(), c.Right-c.Left, c.Bottom-c.Top
+	if !s.w.noRedirect {
+		// The frames show through DirectComposition from now on, over
+		// the web views, with their alpha: the content makes its
+		// renderer again (Native), and frames drawn in memory go
+		// through the compositor.
+		s.send(platform.SurfaceEvent{Kind: platform.SurfaceRenew})
+		procInvalidateRectW.Call(s.hwnd, 0, 0)
+	}
+	return nil
+}
+
 func (s *surface) NewWebView(o *platform.WindowOptions, h platform.WindowHandler) (platform.WebView, error) {
 	b := s.w.b
 	if err := b.startEnvironment(o); !webViewBuilt || err != nil {
 		return nil, err
 	}
-	if s.layer == nil {
-		l, err := newWebLayer(s.hwnd)
-		if err != nil {
-			return nil, err
-		}
-		s.layer = l
-		if !s.w.noRedirect {
-			// The frames show through DirectComposition from now on, over
-			// the web views, with their alpha: the content makes its
-			// renderer again (Native), and frames drawn in memory go
-			// through the compositor.
-			s.send(platform.SurfaceEvent{Kind: platform.SurfaceRenew})
-			procInvalidateRectW.Call(s.hwnd, 0, 0)
-		}
+	if err := s.ensureWebLayer(); err != nil {
+		return nil, err
 	}
 	v := &window{
 		b: b, h: h, opts: o, host: s.w, zoom: 1,
@@ -226,10 +272,19 @@ func (s *surface) NewWebView(o *platform.WindowOptions, h platform.WindowHandler
 		c := *o.BackgroundColor
 		v.bg = &c
 	}
-	// Only apps with web views in native UI link the script of their keys.
+	// Only apps with web views in native UI link the script of their keys,
+	// and the backing and the stretch of their views.
 	forwardKeys = (*window).forwardUnhandledKeys
+	placeBackingFn, freeBackingFn, refreshBackingFn = (*window).placeBacking, (*window).freeBacking, (*window).refreshBacking
+	stretchWebViews = (*window).stretchEmbedded
+	if o.ScrollToContainer {
+		placeBand = (*window).placeBand
+	}
 	v.clipVis, v.webVis = s.layer.visual(), s.layer.visual()
-	comCall(v.clipVis, dcompVisualAddVisual, v.webVis, 1, 0)
+	v.backVis = s.layer.visual()
+	comCall(v.clipVis, dcompVisualAddVisual, v.backVis, 1, 0)
+	comCall(v.clipVis, dcompVisualAddVisual, v.webVis, 1, v.backVis)
+	v.webBG = v.webViewBackgroundColor()
 	s.w.webViews = append(s.w.webViews, v)
 	b.whenEnvironment(v.createWebView)
 	return v, nil
@@ -332,6 +387,12 @@ func (s *surface) PlaceWebViews(views []platform.WebViewPlacement) {
 	if s.w.closed || s.layer == nil {
 		return
 	}
+	// The client area these were laid out at is the base a resizing
+	// stretches them from (wmSize).
+	var c rect
+	procGetClientRect.Call(s.hwnd, uintptr(unsafe.Pointer(&c)))
+	s.webDPI, s.webW, s.webH = s.dpi(), c.Right-c.Left, c.Bottom-c.Top
+	s.webStretched = false
 	s.placed = append(s.placed[:0], views...)
 	var shown []*window
 	for _, p := range views {
@@ -369,6 +430,26 @@ func (s *surface) PlaceWebViews(views []platform.WebViewPlacement) {
 
 const dcompVisualRemoveAllVisuals = 18
 
+// dxgiSwapChain1GetDesc1 is the vtable slot for IDXGISwapChain1::GetDesc1
+// (IUnknown 0..2, IDXGIObject 3..6, IDXGIDeviceSubObject 7, IDXGISwapChain 8..17, GetDesc1 18).
+const dxgiSwapChain1GetDesc1 = 18
+
+const (
+	factoryCreateSwapChainForComposition = 24 // IDXGIFactory2, after IDXGIFactory1
+	dxgiSwapChainPresent                 = 8
+	dxgiSwapChainGetBuffer               = 9
+)
+
+// backingDesc is DXGI_SWAP_CHAIN_DESC1.
+type backingDesc struct {
+	Width, Height, Format          uint32
+	Stereo                         int32
+	SampleCount, SampleQuality     uint32
+	BufferUsage, BufferCount       uint32
+	Scaling, SwapEffect, AlphaMode uint32
+	Flags                          uint32
+}
+
 // placeEmbedded shows a web view where the content last showed it, or
 // hides it, once it has its controller. It stays hidden while its host
 // is.
@@ -403,20 +484,45 @@ func (w *window) placeEmbedded() {
 	// frame, if a transform of the content scales it.
 	width, height := px(f.X+f.W)-fx, px(f.Y+f.H)-fy
 	at, scale := [2]float32{fx, fy}, [2]float32{1, 1}
-	if sx, sy := w.placement.Scale(); sx != 1 || sy != 1 {
+	if w.foreign {
+		// Foreign composition content (such as an IDXGISwapChain1) is scaled
+		// from its physical buffer size to the element's physical rect.
+		if bw, bh := w.contentSize(); bw > 0 && bh > 0 {
+			scale = [2]float32{width / float32(bw), height / float32(bh)}
+		}
+	} else if sx, sy := w.placement.Scale(); sx != 1 || sy != 1 {
 		pw, ph := w.placement.Size()
 		width, height = max(px(pw), 1), max(px(ph), 1)
 		at = [2]float32{float32(f.X * k), float32(f.Y * k)}
 		scale = [2]float32{float32(f.W*k) / width, float32(f.H*k) / height}
 	}
-	w.pageAt, w.pageScale = at, scale
-	// The page draws from its visual's origin.
-	place(w.webVis, at[0]-cx, at[1]-cy, scale[0], scale[1])
 	var radii [4]float32
 	for i, r := range w.placement.Radii {
 		radii[i] = float32(r * k)
 	}
+	if placeBand != nil && !w.foreign && scale[1] > 0 {
+		// The band is in the page's pixels, which a transform scales.
+		var shift float32
+		shift, height = placeBand(w, height, (cy-at[1])/scale[1], (px(c.Y+c.H)-cy)/scale[1], &radii)
+		at[1] += shift * scale[1]
+		fy += shift * scale[1]
+	}
+	w.pageAt, w.pageScale = at, scale
+	// The page draws from its visual's origin.
+	place(w.webVis, at[0]-cx, at[1]-cy, scale[0], scale[1])
+	if w.foreign && scale[0] > 0 && scale[1] > 0 {
+		var rx, ry [4]float32
+		for i, r := range radii {
+			rx[i] = r / scale[0]
+			ry[i] = r / scale[1]
+		}
+		w.roundCornersXY(s.layer, width/scale[0], height/scale[1], rx, ry)
+		return
+	}
 	w.roundCorners(s.layer, width, height, radii)
+	if placeBackingFn != nil {
+		placeBackingFn(w, s, cx, cy, at, width, height, scale, radii)
+	}
 	if w.controller == 0 {
 		return
 	}
@@ -425,7 +531,241 @@ func (w *window) placeEmbedded() {
 		// in windows of its own, as a select's options.
 		putBounds(w.controller, rect{int32(fx), int32(fy), int32(fx + width), int32(fy + height)})
 	}
-	comCall(w.controller, ctlPutIsVisible, boolArg(w.shown && !w.host.hidden))
+	w.putIsVisible()
+}
+
+// stretchEmbedded takes the web view's visuals with the client area of its
+// host as the area resizes, which the frame's swap chain stretches over at
+// once and the hole in it with that: scaling clipVis stretches both webVis
+// and backVis (and their clips) until the frame of the new size places
+// them (#2870). The page keeps its own bounds.
+func (w *window) stretchEmbedded(sx, sy float64) {
+	s := w.host.surface
+	if s == nil || !w.shown {
+		return
+	}
+	k := float64(s.dpi()) / 96
+	c := w.placement.Clip
+	cx, cy := float32(math.Round(c.X*k)), float32(math.Round(c.Y*k))
+	rx, ry := float32(sx), float32(sy)
+	place(w.clipVis, cx*rx, cy*ry, rx, ry)
+}
+
+func (w *window) refreshBacking() {
+	if s := w.host.surface; s != nil && s.layer != nil {
+		w.placeEmbedded()
+		s.layer.commit()
+	}
+}
+
+// placeBacking covers the element with the web view's background color from
+// under WebView2's visuals, which grow to a size put_Bounds was given only
+// a composition later: until then the color fills what they leave open, and
+// behind a transparent window nothing would show but the desktop (#2870).
+func (w *window) placeBacking(s *surface, cx, cy float32, at [2]float32, width, height float32, scale [2]float32, radii [4]float32) {
+	if w.backVis == 0 || w.foreign || !w.shown || width <= 0 || height <= 0 {
+		return
+	}
+	if w.webBG == 0 {
+		// A transparent web view shows through what is behind the window.
+		w.freeBacking()
+		return
+	}
+	if dev := s.w.b.composition(); dev != nil {
+		if w.backSC != 0 && w.backDev != dev {
+			w.freeBacking()
+		}
+		if w.backSC == 0 {
+			if !w.makeBacking(dev) {
+				return
+			}
+		} else if w.backBG != w.webBG {
+			if w.paintBacking() {
+				w.backBG = w.webBG
+			}
+		}
+	} else {
+		s.w.b.composeLater(s.w.b.compRetry)
+	}
+	if w.backSC == 0 {
+		return
+	}
+	// Stretched over the same box as the page, from its 2x2 swap chain.
+	place(w.backVis, at[0]-cx, at[1]-cy, scale[0]*width/2, scale[1]*height/2)
+	var rx, ry [4]float32
+	for i, r := range radii {
+		rx[i] = r * 2 / width
+		ry[i] = r * 2 / height
+	}
+	w.roundBackingCorners(s.layer, rx, ry)
+}
+
+// makeBacking fills backSC with a 2x2 swap chain of the web view's
+// background color on the shared composition device, whose frames outlive
+// GPU resets. Reports whether it did.
+func (w *window) makeBacking(dev *composition) bool {
+	var factory uintptr
+	if hr, _, _ := procCreateDXGIFactory1.Call(uintptr(unsafe.Pointer(&iidIDXGIFactory2)), uintptr(unsafe.Pointer(&factory))); failed(hr) || factory == 0 {
+		return false
+	}
+	defer release(factory)
+	// A swap chain for composition, flipping and premultiplied, as the
+	// renderer's; the web layer's own device takes it as foreign content.
+	desc := backingDesc{Width: 2, Height: 2, Format: dxgiFormatB8G8R8A8, SampleCount: 1,
+		BufferUsage: 0x20, BufferCount: 2, SwapEffect: 3, AlphaMode: dxgiAlphaPremultiplied}
+	var sc uintptr
+	if hr := comCall(factory, factoryCreateSwapChainForComposition, dev.d3d, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&sc))); failed(hr) || sc == 0 {
+		log.Printf("mygo: cannot make a web view's background: %v", hresultError("IDXGIFactory2::CreateSwapChainForComposition", hr))
+		return false
+	}
+	w.backSC, w.backDev, w.backBG = sc, dev, w.webBG
+	comCall(w.backVis, dcompVisualSetContent, sc)
+	return w.paintBacking()
+}
+
+// paintBacking fills the swap chain with the color webBG holds for it.
+func (w *window) paintBacking() bool {
+	var tex uintptr
+	hr := comCall(w.backSC, dxgiSwapChainGetBuffer, 0, uintptr(unsafe.Pointer(&iidID3D11Texture2D)), uintptr(unsafe.Pointer(&tex)))
+	if failed(hr) || tex == 0 {
+		w.backingFailed("IDXGISwapChain::GetBuffer", hr)
+		return false
+	}
+	// The color as premultiplied BGRA, of A, R, G and B bytes.
+	c := w.webBG
+	px := c&0xFF<<24 | c>>8&0xFF<<16 | c>>16&0xFF<<8 | c>>24
+	pixels := [4]uint32{px, px, px, px}
+	box := [6]uint32{0, 0, 0, 2, 2, 1}
+	comCall(w.backDev.ctx, d3dCtxUpdateSubresource, tex, 0, uintptr(unsafe.Pointer(&box)), uintptr(unsafe.Pointer(&pixels)), 8, 0)
+	release(tex)
+	if hr := comCall(w.backSC, dxgiSwapChainPresent, 0, 0); failed(hr) {
+		w.backingFailed("IDXGISwapChain::Present", hr)
+		return false
+	}
+	return true
+}
+
+// backingFailed releases a broken backing swap chain and triggers device
+// recovery when the shared composition device was lost.
+func (w *window) backingFailed(op string, hr uintptr) {
+	dev := w.backDev
+	w.freeBacking()
+	if dev != nil && dev.lost() {
+		w.b.loseComposition(hresultError(op, hr))
+	}
+}
+
+// webViewBackgroundColor is what fills a web view before its page paints:
+// opaque white by default, the background color set for it, or nothing for
+// one asked to show what is behind the window through its page.
+func (w *window) webViewBackgroundColor() uint32 {
+	switch {
+	case w.vibrancy != "":
+		return 0
+	case w.opts.Transparent && (w.bg == nil || !w.noRedirect):
+		return 0
+	case w.bg != nil && w.bg.A == 0:
+		return 0
+	case w.bg != nil:
+		return 0xFF | uint32(w.bg.R)<<8 | uint32(w.bg.G)<<16 | uint32(w.bg.B)<<24
+	}
+	return 0xFFFFFFFF
+}
+
+// freeBacking lets go of the web view's backing, as its color went
+// transparent or the device it was made on went away.
+func (w *window) freeBacking() {
+	if w.backSC != 0 {
+		comCall(w.backVis, dcompVisualSetContent, 0)
+		release(w.backSC)
+		w.backSC, w.backDev, w.backBG = 0, nil, 0
+	}
+	if w.backCorners != 0 {
+		comCall(w.backVis, dcompVisualSetClipObject, 0)
+		release(w.backCorners)
+		w.backCorners = 0
+	}
+}
+
+// roundBackingCorners cuts backVis to its 2x2 swap chain's rectangle, its
+// corners of the same shape the page's are shown in.
+func (w *window) roundBackingCorners(l *webLayer, rx, ry [4]float32) {
+	if rx == [4]float32{} && ry == [4]float32{} {
+		if w.backCorners != 0 {
+			comCall(w.backVis, dcompVisualSetClipObject, 0)
+			release(w.backCorners)
+			w.backCorners = 0
+		}
+		return
+	}
+	if w.backCorners == 0 {
+		if failed(comCall(l.dcomp, dcompDevCreateRectangleClip, uintptr(unsafe.Pointer(&w.backCorners)))) {
+			w.backCorners = 0
+			return
+		}
+		comCall(w.backVis, dcompVisualSetClipObject, w.backCorners)
+	}
+	c := w.backCorners
+	comCallFloat32(c, rectClipSetLeft, 0)
+	comCallFloat32(c, rectClipSetTop, 0)
+	comCallFloat32(c, rectClipSetRight, 2)
+	comCallFloat32(c, rectClipSetBottom, 2)
+	// The setters' order goes around by the bottom-left first.
+	order := [4]int{0, 1, 3, 2}
+	for i, idx := range order {
+		comCallFloat32(c, rectClipSetTopLeftRadius+4*i, rx[idx])
+		comCallFloat32(c, rectClipSetTopLeftRadius+4*i+2, ry[idx])
+	}
+}
+
+// syncEmbeddedShown hides the web views of a host minimized, and shows
+// them again once it is restored, the keyboard back in the one that had
+// it.
+func (w *window) syncEmbeddedShown() {
+	for _, v := range w.webViews {
+		if v.controller == 0 || v.closed {
+			continue
+		}
+		if !w.seen() {
+			v.refocus = v.focused
+		}
+		v.putIsVisible()
+		if w.seen() && v.refocus {
+			v.refocus = false
+			if w.IsFocused() {
+				v.focusWebView()
+			}
+		}
+	}
+}
+
+// ContentSize returns the size in pixels of the app's content it shows
+// when that is a swap chain, or 0, 0 (platform.ContentSizeWebView).
+func (w *window) ContentSize() (int32, int32) {
+	if !w.foreign {
+		return 0, 0
+	}
+	return w.contentSize()
+}
+
+// contentSize returns the pixel size of the content (an IDXGISwapChain1) shown
+// in webVis, or 0 when the content is not a swap chain or cannot be queried.
+func (w *window) contentSize() (int32, int32) {
+	if w.content == 0 {
+		return 0, 0
+	}
+	sc1 := queryInterface(w.content, &iidIDXGISwapChain1)
+	if sc1 == 0 {
+		return 0, 0
+	}
+	defer release(sc1)
+	// DXGI_SWAP_CHAIN_DESC1 is 48 bytes on both 32-bit and 64-bit Windows;
+	// its first two UINT fields are Width and Height.
+	var desc [48]byte
+	if failed(comCall(sc1, dxgiSwapChain1GetDesc1, uintptr(unsafe.Pointer(&desc[0])))) {
+		return 0, 0
+	}
+	return int32(binary.LittleEndian.Uint32(desc[0:4])), int32(binary.LittleEndian.Uint32(desc[4:8]))
 }
 
 // webViewAt returns the web view that takes the pointer at x, y in the
@@ -491,7 +831,7 @@ func (s *surface) forwardMouse(m uint32, wp, lp uintptr) bool {
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			s.tracking = true
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: mods()})
+		s.mouseMoved(lp)
 	case wmLButtonDown, wmLButtonDblClk, wmRButtonDown, wmRButtonDblClk, wmMButtonDown, wmMButtonDblClk, wmXButtonDown, wmXButtonDblClk:
 		if s.webCapture == nil {
 			s.webCapture = v
@@ -589,28 +929,20 @@ func (w *window) closeWebView() {
 	w.failPending(errDestroyed)
 	h := w.host
 	s := h.surface
-	if w.focused && s != nil {
+	// The content of a window being destroyed gets no keyboard: it would
+	// activate the window again, after its owner was.
+	if w.focused && s != nil && !h.destroying {
 		procSetFocus.Call(s.hwnd)
 	}
-	if w.controller != 0 {
-		comCall(w.controller, ctlClose)
-		release(w.settings)
-		release(w.webview)
-		release(w.controller)
-		w.controller, w.webview, w.settings = 0, 0, 0
+	w.releaseWebView()
+	if w.content != 0 {
+		if w.webVis != 0 {
+			comCall(w.webVis, dcompVisualSetContent, 0)
+		}
+		release(w.content)
+		w.content = 0
 	}
-	release(w.comp)
-	release(w.comp3)
-	release(w.uia)
-	w.comp, w.comp3, w.uia = 0, 0, 0
 	if s != nil {
-		if s.webHover == w {
-			s.webHover = nil
-		}
-		if s.webCapture == w {
-			s.webCapture = nil
-			procReleaseCapture.Call()
-		}
 		s.placed = slices.DeleteFunc(s.placed, func(p platform.WebViewPlacement) bool { return p.WebView == platform.WebView(w) })
 		if i := slices.Index(s.stacked, w); i >= 0 && s.layer != nil {
 			comCall(s.layer.root, dcompVisualRemoveVisual, w.clipVis)
@@ -622,8 +954,57 @@ func (w *window) closeWebView() {
 	release(w.webVis)
 	release(w.clipVis)
 	release(w.effect)
-	w.corners, w.webVis, w.clipVis, w.effect = 0, 0, 0, 0
+	if freeBackingFn != nil {
+		freeBackingFn(w)
+	}
+	release(w.backVis)
+	w.corners, w.webVis, w.clipVis, w.effect, w.backVis = 0, 0, 0, 0, 0
 	h.webViews = slices.DeleteFunc(h.webViews, func(v *window) bool { return v == w })
+}
+
+// releaseEmbedded lets go of what a web view has of its composition
+// controller, and of the pointer it had.
+func (w *window) releaseEmbedded() {
+	release(w.comp)
+	release(w.comp3)
+	release(w.uia)
+	w.comp, w.comp3, w.uia, w.cursor = 0, 0, 0, 0
+	s := w.host.surface
+	if s == nil {
+		return
+	}
+	if s.webHover == w {
+		s.webHover = nil
+	}
+	if s.webCapture == w {
+		s.webCapture = nil
+		procReleaseCapture.Call()
+	}
+}
+
+// renewEmbedded readies a web view whose browser process ended for another
+// (browserExited): its host's content takes the keyboard back, and a new
+// visual shows nothing until the next page does.
+func (w *window) renewEmbedded() {
+	w.bandWorld, w.banding, w.bandKept = 0, false, false
+	w.bandGen++
+	s := w.host.surface
+	if s == nil {
+		return
+	}
+	if w.focused {
+		w.focused = false
+		procSetFocus.Call(s.hwnd)
+	}
+	if s.layer == nil {
+		return
+	}
+	comCall(w.clipVis, dcompVisualRemoveVisual, w.webVis)
+	release(w.corners)
+	release(w.webVis)
+	w.corners, w.webVis = 0, s.layer.visual()
+	comCall(w.clipVis, dcompVisualAddVisual, w.webVis, 1, w.backVis)
+	s.layer.commit()
 }
 
 // closeWebViews closes the web views of a window that closes, and frees

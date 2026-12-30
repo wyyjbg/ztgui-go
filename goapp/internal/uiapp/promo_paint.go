@@ -31,6 +31,7 @@ import (
 
 	"dingpan/internal/present"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -66,11 +67,11 @@ var (
 	curveNowCol = ColNote
 	// curveTierCols 各档线的颜色。**替换**：旧口 CURVE_COLORS 六色里只有 #4fc3f7 在色板里
 	// （= ColInfo），其余五种没有对应 token，按「不新增色值」换成主题色，顺序第 0 条保持不变。
-	curveTierCols = []ui.Color{ColInfo, ColAcc, ColDown, ColWarn, ColNote, ColDim}
+	curveTierCols = []style.Color{ColInfo, ColAcc, ColDown, ColWarn, ColNote, ColDim}
 )
 
 // curveTierColor 第 i 条档线的颜色（档位按升序排，所以 i 稳定：同一档每次刷新同色）。
-func curveTierColor(i int) ui.Color {
+func curveTierColor(i int) style.Color {
 	if i < 0 {
 		i = 0
 	}
@@ -360,7 +361,7 @@ func curveRateText(v float64) string {
 // curveLegendItem 图例一段（文字 + 线上色）。
 type curveLegendItem struct {
 	Text string
-	Col  ui.Color
+	Col  style.Color
 }
 
 // curveLegendItems 图例内容（draw_curve:1961-1971）：主线一段 + 每个可见档位一段 + 右轴一段。
@@ -469,7 +470,7 @@ func (u *uiRuntime) paintCurve(p *ui.Painter, r ui.Rect) {
 	}
 	g := curveLayout(r)
 	if g.TooBig {
-		p.Text(r.X+8, r.Y+8, fmt.Sprintf("窗口太小（画布只剩 %d×%d DIP，旧口这种情况直接不画）",
+		chartText(p, r.X+8, r.Y+8, fmt.Sprintf("窗口太小（画布只剩 %d×%d DIP，旧口这种情况直接不画）",
 			int(r.W), int(r.H)), 11, ColWarn)
 		return
 	}
@@ -534,7 +535,7 @@ func (u *uiRuntime) paintCurve(p *ui.Painter, r ui.Rect) {
 		lbl := curvePctTick(rv)
 		u.drawRightText(p, x0-8, y-6, 12, lbl, curveAxisCol)
 		if showZT {
-			p.Text(x1+8, scaleY(cv, 0, ztop, y0, h)-6, curveCountTick(cv), 12, curveAxisCol)
+			chartText(p, x1+8, scaleY(cv, 0, ztop, y0, h)-6, curveCountTick(cv), 12, curveAxisCol)
 		}
 	}
 	// 竖网格：每 30 分钟一条 + HH:MM 标签（认不出时间的点跳过）。
@@ -546,7 +547,7 @@ func (u *uiRuntime) paintCurve(p *ui.Painter, r ui.Rect) {
 		u.drawCentered(p, xs[i], y1+4, 12, s.Pts[i].T, curveAxisCol)
 	}
 	// 画框（旧口先画框再画线，免得框压住线）。这里放在线之前，同一条规矩。
-	p.Stroke(lay, curveFrameCol, 0, 1)
+	p.Border(lay, curveFrameCol, 1, 0)
 
 	// 右轴：当日涨停家数（虚线 1.2 / dash 5-3）。**只有勾了右轴才画** —— 勾掉就没有这条线、
 	// 没有右列刻度、图例少一段（与旧口 chk('curveZt') 完全一致）。
@@ -594,7 +595,7 @@ func (u *uiRuntime) paintCurve(p *ui.Painter, r ui.Rect) {
 		if tx+lw > x1 {
 			tx = nx - 4 - lw
 		}
-		p.Text(tx, y0+2, lbl, 11, curveNowCol)
+		chartText(p, tx, y0+2, lbl, 11, curveNowCol)
 	}
 	if nd == 0 {
 		u.drawCentered(p, (x0+x1)/2, y0+h/2-6, 12,
@@ -619,14 +620,14 @@ func (u *uiRuntime) paintCurve(p *ui.Painter, r ui.Rect) {
 			break
 		}
 		p.Line(lx, legY, lx+18, legY, 3, it.Col)
-		p.Text(lx+22, r.Y+12, it.Text, 12, curveLegendCol)
+		chartText(p, lx+22, r.Y+12, it.Text, 12, curveLegendCol)
 		lx += 26 + u.textW(p, it.Text, 12)
 	}
 	// 轴标题（旧口 gText(x0-8, y0-14) / gText(x1+8, y0-14)）
 	titleY := lay.Y - 22
 	u.drawRightText(p, x0-8, titleY, 12, "晋级率", curveAxisCol)
 	if showZT {
-		p.Text(x1+8, titleY, "涨停只数", 12, curveAxisCol)
+		chartText(p, x1+8, titleY, "涨停只数", 12, curveAxisCol)
 	}
 	if nt := curveNotNumericNote(s.NotNumeric); nt != "" {
 		u.drawRightText(p, x1, y1+18, 11, nt, ColWarn)
@@ -647,7 +648,7 @@ func pairXY(xs, ys []float32) [][2]float32 {
 }
 
 // strokeDashedPolyline 虚线折线：逐段 Path+Dash（旧口右轴那条是 dash 5/3、线宽 1.2）。
-func (u *uiRuntime) strokeDashedPolyline(p *ui.Painter, pts [][2]float32, width float32, col ui.Color, dash, gap float32) {
+func (u *uiRuntime) strokeDashedPolyline(p *ui.Painter, pts [][2]float32, width float32, col style.Color, dash, gap float32) {
 	if len(pts) < 2 {
 		return
 	}
@@ -657,7 +658,7 @@ func (u *uiRuntime) strokeDashedPolyline(p *ui.Painter, pts [][2]float32, width 
 }
 
 // drawCentered 水平居中（x 是中心）。Painter.Text 的 y 是文字**上沿**。
-func (u *uiRuntime) drawCentered(p *ui.Painter, cx, yTop float32, size float32, s string, col ui.Color) {
+func (u *uiRuntime) drawCentered(p *ui.Painter, cx, yTop float32, size float32, s string, col style.Color) {
 	if s == "" {
 		return
 	}
@@ -665,9 +666,9 @@ func (u *uiRuntime) drawCentered(p *ui.Painter, cx, yTop float32, size float32, 
 }
 
 // drawRightText 右对齐（x 是右边界）。
-func (u *uiRuntime) drawRightText(p *ui.Painter, rightX, yTop, size float32, s string, col ui.Color) {
+func (u *uiRuntime) drawRightText(p *ui.Painter, rightX, yTop, size float32, s string, col style.Color) {
 	if s == "" {
 		return
 	}
-	p.Text(rightX-u.textW(p, s, size), yTop, s, size, col)
+	chartText(p, rightX-u.textW(p, s, size), yTop, s, size, col)
 }

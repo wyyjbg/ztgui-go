@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -44,11 +45,11 @@ func fakeLogs(from, n int) []logLine {
 // logPageTester 与 view.go 的主区同构：Column(Fill) → Row(Grow(1) + Stretch) → logView。
 // 不套这一层，ui.Scroll 的 Grow(1) 拿不到有界高度，视口就等于内容 → 永远不会「离底」。
 func logPageTester(u *uiRuntime) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		applyBrandTheme(c)
-		ui.Column(c).Fill().Gap(0).Children(func() {
-			ui.Row(c).Grow(1).Gap(0).AlignItems(ui.Stretch).Children(func() {
-				u.logView(c)
+	return ui.NewTester(func() {
+		applyBrandTheme()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.Gap(0), s.Align(s.Stretch)).Children(func() {
+				u.logView()
 			})
 		})
 	}, 900, 320)
@@ -109,8 +110,8 @@ func TestLogViewFollowsEndOnlyWhenStuck(t *testing.T) {
 	tt.Frame()
 	tt.Frame() // 一帧只拿到布局，滚动位置要等这一帧夹完；两帧之后读到的才是稳态
 
-	max1 := float64(u.m.logScroll.MaxY)
-	y1 := float64(u.m.logScroll.Y)
+	max1 := float64(u.m.logScroll.MaxY())
+	y1 := float64(u.m.logScroll.Y())
 	if max1 <= 0 {
 		t.Fatalf("120 行日志没撑出可滚内容（MaxY=%.1f）：夹具或视口不对", max1)
 	}
@@ -120,9 +121,10 @@ func TestLogViewFollowsEndOnlyWhenStuck(t *testing.T) {
 
 	// —— 新日志进来，人还贴底 → 必须跟上去 ——
 	u.m.logs = append(u.m.logs, fakeLogs(120, 40)...)
+	u.m.changed.logs.Notify()
 	tt.Frame()
 	tt.Frame()
-	max2, y2 := float64(u.m.logScroll.MaxY), float64(u.m.logScroll.Y)
+	max2, y2 := float64(u.m.logScroll.MaxY()), float64(u.m.logScroll.Y())
 	if max2 <= max1 {
 		t.Fatalf("加了 40 行内容却没长高（MaxY %.1f → %.1f）：这条测不出跟随", max1, max2)
 	}
@@ -131,21 +133,22 @@ func TestLogViewFollowsEndOnlyWhenStuck(t *testing.T) {
 	}
 
 	// —— 用户往上翻（真走 MyGo 的滚动路：位置由容器写回 ScrollState）——
-	tt.Move(450, 160)
-	tt.Scroll(450, 160, 0, -300)
+	tt.MoveTo(ui.Point{X: 450, Y: 160})
+	tt.Scroll(ui.Point{X: 450, Y: 160}, 0, -300)
 	tt.Advance(2 * time.Second) // 触摸板/滚轮可能有 glide，推进时钟让它落定
 	tt.Frame()
 	tt.Frame()
-	up := float64(u.m.logScroll.Y)
+	up := float64(u.m.logScroll.Y())
 	if up > max2-100 {
-		t.Fatalf("上翻后仍停在底部（Y=%.1f MaxY=%.1f）：贴底判据没起作用，后面测不出「不打扰」", up, float64(u.m.logScroll.MaxY))
+		t.Fatalf("上翻后仍停在底部（Y=%.1f MaxY=%.1f）：贴底判据没起作用，后面测不出「不打扰」", up, float64(u.m.logScroll.MaxY()))
 	}
 
 	// —— 再来新日志：位置必须**一动不动**（把他拽回去就是这条要防的病）——
 	u.m.logs = append(u.m.logs, fakeLogs(160, 40)...)
+	u.m.changed.logs.Notify()
 	tt.Frame()
 	tt.Frame()
-	y3, max3 := float64(u.m.logScroll.Y), float64(u.m.logScroll.MaxY)
+	y3, max3 := float64(u.m.logScroll.Y()), float64(u.m.logScroll.MaxY())
 	if max3 <= max2 {
 		t.Fatalf("又加了 40 行内容却没长高（MaxY %.1f → %.1f）", max2, max3)
 	}
@@ -157,19 +160,20 @@ func TestLogViewFollowsEndOnlyWhenStuck(t *testing.T) {
 	}
 
 	// —— 他自己滚回底部 → 跟随恢复 ——
-	tt.Scroll(450, 160, 0, 10000)
+	tt.Scroll(ui.Point{X: 450, Y: 160}, 0, 10000)
 	tt.Advance(2 * time.Second)
 	tt.Frame()
 	tt.Frame()
-	back := float64(u.m.logScroll.Y)
-	if math.Abs(back-float64(u.m.logScroll.MaxY)) > 0.51 {
-		t.Fatalf("滚回底部没落到底：Y=%.1f MaxY=%.1f", back, float64(u.m.logScroll.MaxY))
+	back := float64(u.m.logScroll.Y())
+	if math.Abs(back-float64(u.m.logScroll.MaxY())) > 0.51 {
+		t.Fatalf("滚回底部没落到底：Y=%.1f MaxY=%.1f", back, float64(u.m.logScroll.MaxY()))
 	}
 	u.m.logs = append(u.m.logs, fakeLogs(200, 30)...)
+	u.m.changed.logs.Notify()
 	tt.Frame()
 	tt.Frame()
-	if math.Abs(float64(u.m.logScroll.Y)-float64(u.m.logScroll.MaxY)) > 0.51 {
-		t.Errorf("回到贴底后新日志又跟不上：Y=%.1f MaxY=%.1f", float64(u.m.logScroll.Y), float64(u.m.logScroll.MaxY))
+	if math.Abs(float64(u.m.logScroll.Y())-float64(u.m.logScroll.MaxY())) > 0.51 {
+		t.Errorf("回到贴底后新日志又跟不上：Y=%.1f MaxY=%.1f", float64(u.m.logScroll.Y()), float64(u.m.logScroll.MaxY()))
 	}
 }
 
@@ -182,18 +186,19 @@ func TestLogViewKeepsUserOffsetAcrossFrames(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		tt.Frame()
 	}
-	tt.Move(450, 160)
-	tt.Scroll(450, 160, 0, -180)
+	tt.MoveTo(ui.Point{X: 450, Y: 160})
+	tt.Scroll(ui.Point{X: 450, Y: 160}, 0, -180)
 	tt.Advance(2 * time.Second)
 	tt.Frame()
-	held := float64(u.m.logScroll.Y)
-	if held > float64(u.m.logScroll.MaxY)-logStickGap {
-		t.Fatalf("上翻后仍停在底部（Y=%.1f MaxY=%.1f）：贴底判据没起作用，这条测不出「不打扰」", held, float64(u.m.logScroll.MaxY))
+	held := float64(u.m.logScroll.Y())
+	if held > float64(u.m.logScroll.MaxY())-logStickGap {
+		t.Fatalf("上翻后仍停在底部（Y=%.1f MaxY=%.1f）：贴底判据没起作用，这条测不出「不打扰」", held, float64(u.m.logScroll.MaxY()))
 	}
 	for i := 0; i < 4; i++ {
 		u.m.logs = append(u.m.logs, fakeLogs(200+i*5, 5)...)
+		u.m.changed.logs.Notify()
 		tt.Frame()
-		if got := float64(u.m.logScroll.Y); math.Abs(got-held) > 0.51 {
+		if got := float64(u.m.logScroll.Y()); math.Abs(got-held) > 0.51 {
 			t.Errorf("第 %d 帧把用户拽走了：Y %.1f → %.1f", i+1, held, got)
 			break
 		}

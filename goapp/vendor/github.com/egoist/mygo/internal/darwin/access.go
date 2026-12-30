@@ -169,6 +169,7 @@ var accessRoles = map[platform.AccessRole][2]string{
 	platform.RoleBanner:        {"AXGroup", "AXLandmarkBanner"},
 	platform.RoleContentInfo:   {"AXGroup", "AXLandmarkContentInfo"},
 	platform.RoleComplementary: {"AXGroup", "AXLandmarkComplementary"},
+	platform.RoleForm:          {"AXGroup", "AXLandmarkForm"},
 	// An article, as WebKit's.
 	platform.RoleArticle: {"AXGroup", "AXDocumentArticle"},
 	// Live regions, as WebKit's, and a rule, as WebKit's separator.
@@ -919,18 +920,31 @@ func (s *surface) destroyAccess() {
 	release(top)
 }
 
-// accessAt returns the innermost element at a point of the view.
+// accessAt returns the innermost element at a point of the view, of
+// those that show there: not a row a scroll container cuts there, and
+// respecting paint order when z-ordering puts a control over siblings
+// that follow it in tree order.
 func (s *surface) accessAt(x, y float64) id {
-	found := id(0)
-	for _, n := range s.access.Nodes {
-		b := n.Bounds
-		if x >= b.X && y >= b.Y && x < b.X+b.W && y < b.Y+b.H {
+	if order := s.access.HitOrder; len(order) == len(s.access.Nodes) {
+		for i := len(order) - 1; i >= 0; i-- {
+			n := &s.access.Nodes[order[i]]
+			if n.Visible.Contains(x, y) {
+				if el := s.elements[n.ID]; el != nil {
+					return el.obj
+				}
+			}
+		}
+		return 0
+	}
+	for i := len(s.access.Nodes) - 1; i >= 0; i-- {
+		n := &s.access.Nodes[i]
+		if n.Visible.Contains(x, y) {
 			if el := s.elements[n.ID]; el != nil {
-				found = el.obj // later nodes are deeper or above
+				return el.obj
 			}
 		}
 	}
-	return found
+	return 0
 }
 
 // screenRect converts a rectangle of the view to the screen.
@@ -1274,6 +1288,9 @@ func registerAccessClass() {
 				}
 				for name, action := range allowed {
 					if sel(name) == selector {
+						if action == platform.ActionSetValue && !textual(el.node.Role) {
+							return false
+						}
 						return el.node.Actions&action != 0
 					}
 				}

@@ -63,8 +63,9 @@ type chartIndexRec struct {
 }
 
 var (
-	chartIdxMu  sync.Mutex
-	chartIdxMap = map[string]chartIndexRec{}
+	chartIdxGeneration uint64
+	chartIdxMu         sync.Mutex
+	chartIdxMap        = map[string]chartIndexRec{}
 )
 
 // chartIndexKey 键里必须有 market 与 count：
@@ -80,6 +81,7 @@ func chartIndexKey(market int, code string, count int) string {
 func ResetChartDayIndexCache() {
 	chartIdxMu.Lock()
 	chartIdxMap = map[string]chartIndexRec{}
+	chartIdxGeneration++
 	chartIdxMu.Unlock()
 }
 
@@ -106,6 +108,7 @@ func (s *EngineSource) chartDayIndexBars(market int, code string, count int) ([]
 	key := chartIndexKey(market, code, count)
 
 	chartIdxMu.Lock()
+	generation := chartIdxGeneration
 	rec, have := chartIdxMap[key]
 	chartIdxMu.Unlock()
 	if have && len(rec.bars) > 0 {
@@ -122,6 +125,10 @@ func (s *EngineSource) chartDayIndexBars(market int, code string, count int) ([]
 		return nil, false
 	}
 	chartIdxMu.Lock()
+	if generation != chartIdxGeneration {
+		chartIdxMu.Unlock()
+		return indexChartBars(raw), true
+	}
 	if len(chartIdxMap) >= chartIndexMaxEntries {
 		dropOldestChartIndexLocked(now)
 	}

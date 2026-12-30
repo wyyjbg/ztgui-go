@@ -38,8 +38,13 @@ type canvasEngine struct {
 	// its fillStyle.
 	current, kerning, fill string
 	fonts                  map[string]*Font
-	// names are the families the app registered fonts under.
-	names []string
+	// widths holds short prefixes and individual graphemes shared by
+	// words, unlike clusterEngine.words which holds whole words' pens.
+	widths map[wordKey]float32
+	// names are the families the app registered fonts under, and loaded
+	// runs as one of their faces has loaded (System.hearFontLoads).
+	names  []string
+	loaded func()
 	// image is the canvas's pixels read back, reused.
 	image []byte
 	w, h  int
@@ -53,12 +58,12 @@ type fontCSS struct{ pre, family string }
 // and the texts of its glyphs, which a layout kept after the System let go
 // of the Font still draws.
 type canvasFont struct {
-	css    fontCSS
+	css    string
 	glyphs *glyphTexts
 }
 
 func newCanvas() *canvasEngine {
-	e := &canvasEngine{fonts: map[string]*Font{}}
+	e := &canvasEngine{fonts: map[string]*Font{}, widths: map[wordKey]float32{}}
 	e.clusterEngine.init(e)
 	doc := js.Global().Get("document")
 	if doc.IsUndefined() {
@@ -124,8 +129,7 @@ func (e *canvasEngine) setFont(css string) {
 
 func (e *canvasEngine) font(style Style) *Font {
 	size := style.FontSize()
-	fc := cssOf(style)
-	css := fc.at(size)
+	css := cssOf(style).at(size)
 	if f, ok := e.fonts[css]; ok {
 		return f
 	}
@@ -135,7 +139,7 @@ func (e *canvasEngine) font(style Style) *Font {
 	// Core Text's font smoothing emboldens lighter text more, and Skia
 	// corrects coverage by the text's luminance. Thick text is drawn in
 	// white, the boldest.
-	f := &Font{Size: size, data: &canvasFont{fc, e.glyphs}, shaded: true, thickens: true}
+	f := &Font{Size: size, data: &canvasFont{css, e.glyphs}, shaded: true, thickens: true}
 	if a := m.Get("fontBoundingBoxAscent"); a.Type() == js.TypeNumber {
 		f.Ascent, f.Descent = float32(a.Float()), float32(m.Get("fontBoundingBoxDescent").Float())
 	} else {
@@ -145,9 +149,14 @@ func (e *canvasEngine) font(style Style) *Font {
 	// through the middle of an x.
 	thick := max(size/14, 1)
 	f.underlineTop, f.underlineThick = -size/10, thick
+	// Browsers give no cap height or x-height: an H's and an x's ink.
+	if h := e.ctx.Call("measureText", "H").Get("actualBoundingBoxAscent"); h.Type() == js.TypeNumber {
+		f.CapHeight = float32(h.Float())
+	}
 	x := e.ctx.Call("measureText", "x").Get("actualBoundingBoxAscent")
 	if x.Type() == js.TypeNumber {
-		f.strikeTop = float32(x.Float())/2 + thick/2
+		f.XHeight = float32(x.Float())
+		f.strikeTop = f.XHeight/2 + thick/2
 	} else {
 		f.strikeTop = size * 0.3
 	}
@@ -158,7 +167,9 @@ func (e *canvasEngine) font(style Style) *Font {
 
 // measure returns how wide text is in f, kerned unless noKern.
 func (e *canvasEngine) measure(f *Font, text string, noKern bool) float32 {
-	e.setFont(e.sized(f, f.Size))
+	// Glyphs draw with the context's kerning. Keep its state the same
+	// whether or not we need to ask for the width.
+	e.setFont(f.data.(*canvasFont).css)
 	kerning := "normal"
 	if noKern {
 		kerning = "none"
@@ -167,12 +178,21 @@ func (e *canvasEngine) measure(f *Font, text string, noKern bool) float32 {
 		e.kerning = kerning
 		e.ctx.Set("fontKerning", kerning)
 	}
-	return float32(e.ctx.Call("measureText", text).Get("width").Float())
-}
-
-// sized returns the CSS font of f at size px.
-func (e *canvasEngine) sized(f *Font, size float32) string {
-	return f.data.(*canvasFont).css.at(size)
+	const maxBytes = 24
+	key := wordKey{f, text, noKern}
+	if len(text) <= maxBytes {
+		if w, ok := e.widths[key]; ok {
+			return w
+		}
+	}
+	w := float32(e.ctx.Call("measureText", text).Get("width").Float())
+	if len(text) <= maxBytes {
+		if len(e.widths) >= 1<<13 {
+			clear(e.widths)
+		}
+		e.widths[key] = w
+	}
+	return w
 }
 
 // shadeGray is the gray glyphs of text of each shade are drawn in: of
@@ -196,12 +216,17 @@ func (e *canvasEngine) glyph(f *Font, id uint32, scale, dx float32, shade Shade,
 	// the pixels' size, the system's font may take another optical size
 	// (SF Pro Display rather than Text), whose glyphs the advances measured
 	// do not fit, as pages draw at the CSS size, scaled.
-	e.setFont(e.sized(f, f.Size))
+	e.setFont(f.data.(*canvasFont).css)
 	m := e.ctx.Call("measureText", text)
 	s := float64(scale)
 	l, r := s*m.Get("actualBoundingBoxLeft").Float(), s*m.Get("actualBoundingBoxRight").Float()
 	a, d := s*m.Get("actualBoundingBoxAscent").Float(), s*m.Get("actualBoundingBoxDescent").Float()
-	const pad = 1
+	// Browsers round the bounding box to whole CSS pixels, and the
+	// rasterized ink, antialiasing included, can reach past it by up to a
+	// CSS pixel and a device pixel more: pad by the scale and two, so the
+	// edge rows of glyphs are not cut off (Chromium on Linux, DejaVu and
+	// Liberation fonts, scales 1 to 3).
+	pad := int(math.Ceil(float64(scale))) + 2
 	left := int(math.Floor(-l+float64(dx))) - pad
 	right := int(math.Ceil(r+float64(dx))) + pad
 	top := int(math.Floor(-a)) - pad
@@ -216,7 +241,10 @@ func (e *canvasEngine) glyph(f *Font, id uint32, scale, dx float32, shade Shade,
 		e.canvas.Set("height", e.h)
 		// A canvas resized forgets its state.
 		e.current = ""
-		e.setFont(e.sized(f, f.Size))
+		e.setFont(f.data.(*canvasFont).css)
+		if e.kerning != "" {
+			e.ctx.Set("fontKerning", e.kerning)
+		}
 		e.ctx.Set("textBaseline", "alphabetic")
 		e.ctx.Set("textAlign", "left")
 		e.fill = ""
@@ -306,7 +334,10 @@ func (e *canvasEngine) fontCount() int {
 // A Font kept by a layout keeps its CSS font and its glyphs' texts.
 func (e *canvasEngine) forgetFonts() {
 	clear(e.fonts)
+	clear(e.widths)
 	e.forgetGlyphs()
+	// The context finds the font anew, as one may have loaded since.
+	e.current = ""
 }
 
 // releaseFonts has nothing to release: the browser keeps its fonts.
@@ -337,20 +368,52 @@ func (e *canvasEngine) systemFamilies() func() []FontFamily { return nil }
 
 // register adds a font file to the document's fonts, as a FontFace of
 // family, or of its own family when family is "" (which the browser does
-// not tell: the face needs a family). Browsers load faces in the
-// background: text laid out before draws with others.
+// not tell: the face needs a family), with the weights, widths and style
+// the file covers (faceDescriptorsOf): a variable font gives every weight
+// of its axis, and the files registered under one family are faces of
+// their own. Browsers load faces in the background: text laid out before
+// is laid out again once the face has loaded (System.fontLoaded).
 func (e *canvasEngine) register(data []byte, family string) error {
 	if family == "" {
 		return errNoFamily
 	}
 	buf := js.Global().Get("Uint8Array").New(len(data))
 	js.CopyBytesToJS(buf, data)
-	face := js.Global().Get("FontFace").New(family, buf.Get("buffer"))
+	desc := map[string]any{}
+	d := faceDescriptorsOf(data)
+	for _, kv := range [...][2]string{{"weight", d.weight}, {"stretch", d.stretch}, {"style", d.style}} {
+		if kv[1] != "" {
+			desc[kv[0]] = kv[1]
+		}
+	}
+	face := js.Global().Get("FontFace").New(family, buf.Get("buffer"), desc)
+	if face.Get("status").String() == "error" {
+		// A descriptor the browser does not parse: the face as it is.
+		face = js.Global().Get("FontFace").New(family, buf.Get("buffer"))
+	}
 	fonts := js.Global().Get("document").Get("fonts")
 	fonts.Call("add", face)
-	face.Call("load").Call("catch", js.Global().Get("Function").New(""))
+	var loaded, failed js.Func
+	done := e.loaded
+	loaded = js.FuncOf(func(js.Value, []js.Value) any {
+		loaded.Release()
+		failed.Release()
+		// The System's lock is not to be waited for on the browser's
+		// event loop.
+		if done != nil {
+			go done()
+		}
+		return nil
+	})
+	failed = js.FuncOf(func(js.Value, []js.Value) any {
+		loaded.Release()
+		failed.Release()
+		return nil
+	})
+	face.Call("load").Call("then", loaded, failed)
 	e.names = append(e.names, family)
 	clear(e.words)
+	clear(e.widths)
 	return nil
 }
 

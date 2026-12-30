@@ -67,3 +67,12 @@ func (up *Update) Install(ctx context.Context, progress func(downloaded, total i
 func relaunchNow() {}
 
 func cleanUpdateLeftovers() {}
+
+// RolledBack returns "": the browser does not update apps.
+func (u *UpdaterModule) RolledBack() string { return "" }
+
+// JudgeStart does nothing: the browser does not update apps.
+func (u *UpdaterModule) JudgeStart() {}
+
+// ConfirmStart does nothing: the browser does not update apps.
+func (u *UpdaterModule) ConfirmStart() {}

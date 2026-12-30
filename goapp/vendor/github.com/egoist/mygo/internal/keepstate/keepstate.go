@@ -4,7 +4,7 @@
 // just works.
 //
 // It keeps data, not the world around it. What a function, a channel, an interface
-// or a pointer to another package's type holds stays as the program made it, and so
+// or a pointer to another module's type holds stays as the program made it, and so
 // does a slice or a map of elements that hold any of those, which couldn't be made
 // whole. A field whose type changed since the value was saved, as a change of the
 // code may have done, stays as it is too. A pointer met a second time, as a list's
@@ -17,8 +17,10 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 )
@@ -36,12 +38,37 @@ var timeType = reflect.TypeFor[time.Time]()
 // its pointers lead to, as a window or its elements, however close by.
 var ownModule = "github.com/egoist/mygo"
 
+// Lazily resolved so apps that don't call KeepState don't link debug.ReadBuildInfo.
+var (
+	appModuleOnce sync.Once
+	appModuleVal  string
+	appModule     *string // non-nil in tests to override mainModulePath
+)
+
+func currentAppModule() string {
+	if appModule != nil {
+		return *appModule
+	}
+	appModuleOnce.Do(func() {
+		appModuleVal = mainModulePath()
+	})
+	return appModuleVal
+}
+
+func mainModulePath() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok || bi.Main.Path == "" || bi.Main.Path == "command-line-arguments" {
+		return ""
+	}
+	return bi.Main.Path
+}
+
 // walk is one Encode or Decode.
 type walk struct {
-	// pkg is the package of the value, and first the start of its path, which
-	// tells an app's other packages from the standard library's whatever its
-	// module is called.
-	pkg, first string
+	// pkg is the package of the value, mod the app's module, and first the
+	// start of pkg, which tells an app's other packages from the standard
+	// library's when mod is not known.
+	pkg, mod, first string
 	// seen are the pointers met.
 	seen  map[unsafe.Pointer]bool
 	nodes int
@@ -52,7 +79,7 @@ type walk struct {
 func newWalk(t reflect.Type) *walk {
 	pkg := pkgOf(t)
 	first, _, _ := strings.Cut(pkg, "/")
-	return &walk{pkg: pkg, first: first, seen: map[unsafe.Pointer]bool{}, fits: map[reflect.Type]bool{}}
+	return &walk{pkg: pkg, mod: currentAppModule(), first: first, seen: map[unsafe.Pointer]bool{}, fits: map[reflect.Type]bool{}}
 }
 
 // Encode returns v, a pointer, as JSON. Values it can't walk it leaves out. What
@@ -109,24 +136,36 @@ func pkgOf(t reflect.Type) string {
 	}
 }
 
+func inModule(path, mod string) bool {
+	if mod == "" {
+		return false
+	}
+	return path == mod || strings.HasPrefix(path, mod+"/")
+}
+
 // walkable says whether to go into a struct: an app's, not the standard
 // library's, whose locks and buffers restart as they are.
 func (w *walk) walkable(t reflect.Type) bool {
 	path := t.PkgPath()
-	if path == "" || path == "main" || path == w.pkg {
+	if path == "" || path == "main" || path == w.pkg || inModule(path, w.mod) {
 		return true
 	}
 	first, _, _ := strings.Cut(path, "/")
 	return first == w.first || strings.Contains(first, ".")
 }
 
-// followed says whether to go through a pointer to t: to data of the value's own
-// package, not to the windows, cameras and bitmaps of others, nor through the
-// framework's own types, which lead to all of a window's elements.
+// followed says whether to go through a pointer to t: to data of the value's
+// package or the app's own module, not to the windows, cameras and bitmaps of
+// other modules, nor through the framework's own types, which lead to all of a
+// window's elements.
 func (w *walk) followed(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.Struct:
-		return t.PkgPath() == w.pkg && !isFramework(t.PkgPath())
+		path := t.PkgPath()
+		if isFramework(path) {
+			return false
+		}
+		return path == "" || path == "main" || path == w.pkg || inModule(path, w.mod)
 	case reflect.Func, reflect.Chan, reflect.UnsafePointer, reflect.Interface:
 		return false
 	}
@@ -134,10 +173,7 @@ func (w *walk) followed(t reflect.Type) bool {
 }
 
 func isFramework(path string) bool {
-	if !strings.HasPrefix(path, ownModule) {
-		return false
-	}
-	return !strings.HasPrefix(path, ownModule+"/examples/")
+	return inModule(path, ownModule) && !strings.HasPrefix(path, ownModule+"/examples/")
 }
 
 // keepable says whether a value of t comes back whole, with nothing in it left to
@@ -146,34 +182,55 @@ func (w *walk) keepable(t reflect.Type) bool {
 	if ok, seen := w.fits[t]; seen {
 		return ok
 	}
-	w.fits[t] = true // a type that holds itself rests on the rest of it
+	seen := make(map[reflect.Type]bool)
+	ok := w.keepableOf(t, seen)
+	if ok {
+		for u := range seen {
+			w.fits[u] = true
+		}
+	} else {
+		w.fits[t] = false
+	}
+	return ok
+}
+
+func (w *walk) keepableOf(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if ok, cached := w.fits[t]; cached {
+		return ok
+	}
+	if seen[t] {
+		return true // a type that holds itself rests on the rest of it
+	}
+	seen[t] = true
 	ok := true
 	switch t.Kind() {
 	case reflect.Func, reflect.Chan, reflect.UnsafePointer, reflect.Interface:
 		ok = false
 	case reflect.Pointer:
-		ok = w.followed(t.Elem()) && w.keepable(t.Elem())
+		ok = w.followed(t.Elem()) && w.keepableOf(t.Elem(), seen)
 	case reflect.Slice, reflect.Array:
-		ok = w.keepable(t.Elem())
+		ok = w.keepableOf(t.Elem(), seen)
 	case reflect.Map:
-		ok = validKey(t.Key()) && w.keepable(t.Elem())
+		ok = validKey(t.Key()) && w.keepableOf(t.Elem(), seen)
 	case reflect.Struct:
 		if t == timeType {
 			break
 		}
 		ok = w.walkable(t)
 		for i := 0; ok && i < t.NumField(); i++ {
-			ok = w.keepable(t.Field(i).Type)
+			ok = w.keepableOf(t.Field(i).Type, seen)
 		}
 	}
-	w.fits[t] = ok
+	if !ok {
+		w.fits[t] = false
+	}
 	return ok
 }
 
 func validKey(t reflect.Type) bool {
 	switch t.Kind() {
 	case reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		return true
 	}
 	return false
@@ -239,6 +296,17 @@ func (w *walk) encode(v reflect.Value, depth int) (any, bool) {
 		}
 		return out, true
 	case reflect.Pointer:
+		if sv, ok := signalValue(v); ok {
+			// What a signal holds, not the signal.
+			if w.seen[v.UnsafePointer()] {
+				return nil, false
+			}
+			w.seen[v.UnsafePointer()] = true
+			return w.encode(sv, depth+1)
+		}
+		if m, _, ok := frameworkJSON(v); ok {
+			return w.encodeFrameworkJSON(v, m)
+		}
 		if !w.followed(v.Type().Elem()) {
 			return nil, false
 		}
@@ -257,6 +325,12 @@ func (w *walk) encode(v reflect.Value, depth int) (any, bool) {
 			}
 			return nil, false
 		}
+		if v.CanAddr() {
+			ptr := v.Addr()
+			if m, _, ok := frameworkJSON(ptr); ok {
+				return w.encodeFrameworkJSON(ptr, m)
+			}
+		}
 		if !w.walkable(v.Type()) {
 			return nil, false
 		}
@@ -272,13 +346,69 @@ func (w *walk) encode(v reflect.Value, depth int) (any, bool) {
 	return nil, false
 }
 
+// signalValue returns the value v, a pointer to a signal of package
+// reactive (ui.Signal), holds, for a state of signals to be kept as its
+// values are: false for another pointer, or no signal.
+func signalValue(v reflect.Value) (reflect.Value, bool) {
+	t := v.Type().Elem()
+	if t.Kind() != reflect.Struct || t.PkgPath() != ownModule+"/internal/reactive" || !strings.HasPrefix(t.Name(), "Signal[") || v.IsNil() {
+		return reflect.Value{}, false
+	}
+	return reachable(v.Elem().FieldByName("value")), true
+}
+
+// frameworkJSON returns v as a JSON marshaler and unmarshaler when v is a
+// non-nil pointer to one of MyGo's own struct types that implements both
+// (such as *ui.Router or *richtext.Text). Other packages' types stay as the
+// program made them, and an app's own types are still walked field by field
+// so unexported state is kept.
+func frameworkJSON(v reflect.Value) (json.Marshaler, json.Unmarshaler, bool) {
+	if v.Kind() != reflect.Pointer || v.IsNil() || !v.CanInterface() {
+		return nil, nil, false
+	}
+	elem := v.Type().Elem()
+	if elem.Kind() != reflect.Struct || !isFramework(elem.PkgPath()) {
+		return nil, nil, false
+	}
+	x := v.Interface()
+	m, okM := x.(json.Marshaler)
+	u, okU := x.(json.Unmarshaler)
+	if !okM || !okU {
+		return nil, nil, false
+	}
+	return m, u, true
+}
+
+func (w *walk) encodeFrameworkJSON(v reflect.Value, m json.Marshaler) (any, bool) {
+	if w.seen[v.UnsafePointer()] {
+		return nil, false
+	}
+	w.seen[v.UnsafePointer()] = true
+	b, err := m.MarshalJSON()
+	if err != nil || !json.Valid(b) {
+		return nil, false
+	}
+	return json.RawMessage(b), true
+}
+
+func decodeFrameworkJSON(u json.Unmarshaler, tree any) {
+	if tree == nil {
+		return
+	}
+	b, err := json.Marshal(tree)
+	if err != nil {
+		return
+	}
+	_ = u.UnmarshalJSON(b)
+}
+
 func keyString(k reflect.Value) (string, bool) {
 	switch k.Kind() {
 	case reflect.String:
 		return k.String(), true
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return strconv.FormatInt(k.Int(), 10), true
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		return strconv.FormatUint(k.Uint(), 10), true
 	}
 	return "", false
@@ -295,7 +425,7 @@ func keyValue(t reflect.Type, s string) (reflect.Value, bool) {
 			return k, false
 		}
 		k.SetInt(n)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		n, err := strconv.ParseUint(s, 10, t.Bits())
 		if err != nil {
 			return k, false
@@ -396,6 +526,18 @@ func (w *walk) decode(v reflect.Value, tree any, depth int) {
 			v.Set(out)
 		}
 	case reflect.Pointer:
+		if sv, ok := signalValue(v); ok {
+			// Read back before the views read it, as KeepState does: no
+			// binding follows it yet.
+			if tree != nil {
+				w.decode(sv, tree, depth+1)
+			}
+			return
+		}
+		if _, u, ok := frameworkJSON(v); ok {
+			decodeFrameworkJSON(u, tree)
+			return
+		}
 		if !w.followed(v.Type().Elem()) {
 			return
 		}
@@ -421,6 +563,12 @@ func (w *walk) decode(v reflect.Value, tree any, depth int) {
 				}
 			}
 			return
+		}
+		if v.CanAddr() {
+			if _, u, ok := frameworkJSON(v.Addr()); ok {
+				decodeFrameworkJSON(u, tree)
+				return
+			}
 		}
 		m, ok := tree.(map[string]any)
 		if !ok || !w.walkable(v.Type()) {

@@ -25,8 +25,9 @@ type ClipShape struct {
 }
 
 // ClipShapeOf returns the shape of op, an OpPushClip of a scene with
-// stops, moved as MovedClipOp moves it: its Stops are a part of stops.
-func ClipShapeOf(op *Op, stops []Stop) ClipShape {
+// stops and images, moved as MovedClipOp moves it: its Stops are a part of
+// stops.
+func ClipShapeOf(op *Op, stops []Stop, images []*Image) ClipShape {
 	o := MovedClipOp(op)
 	c := ClipShape{Rect: o.Rect, Radii: o.Radii, Transform: o.Transform, Continuous: o.Continuous}
 	if o.Paint != PaintSolid {
@@ -41,8 +42,10 @@ func ClipShapeOf(op *Op, stops []Stop) ClipShape {
 			}
 		}
 	}
-	if o.Image != nil {
-		c.Mask, c.MaskSrc, c.MaskVersion = o.Image, o.Src, o.Image.Version()
+	if o.ImageIdx > 0 && int(o.ImageIdx) <= len(images) {
+		if img := images[o.ImageIdx-1]; img != nil {
+			c.Mask, c.MaskSrc, c.MaskVersion = img, o.Src, img.Version()
+		}
 	}
 	return c
 }
@@ -132,9 +135,23 @@ func MovedClip(r Rect, m Affine) (Rect, Affine) {
 
 // MovedClipOp returns op, an OpPushClip, as MovedClip moves it: its
 // rectangle moved, with the points of its gradient, when its transform
-// only moves them, the transform then unset.
+// only moves them, the transform then unset. A clip that nothing masks
+// (ClipShape.Masks) is a rectangle of the frame too when its transform
+// scales it along its axes and moves it, as an element scaled by an
+// animation scales the clips it pushes (#3340), and uniformly when it
+// has corners, whose radii scale with it: its rectangle is the frame's
+// that the transform maps it to (Affine.Bounds).
 func MovedClipOp(op *Op) Op {
 	o := *op
+	if m := o.Transform; scalesAlongAxes(m) && (m.A == m.D || o.Radii == [4]float32{}) &&
+		o.Paint == PaintSolid && o.ImageIdx == 0 {
+		o.Rect = m.Bounds(o.Rect)
+		for i := range o.Radii {
+			o.Radii[i] *= m.A
+		}
+		o.Transform = Affine{}
+		return o
+	}
 	r, m := MovedClip(o.Rect, o.Transform)
 	if m.Set || !o.Transform.Set {
 		return o
@@ -143,6 +160,13 @@ func MovedClipOp(op *Op) Op {
 	o.Rect, o.Transform = r, Affine{}
 	o.moveGradient(dx, dy)
 	return o
+}
+
+// scalesAlongAxes reports whether m scales by a positive factor along
+// each axis and moves, and does more than move: no flip, turn, skew or
+// perspective.
+func scalesAlongAxes(m Affine) bool {
+	return m.Set && m.B == 0 && m.C == 0 && m.G == 0 && m.H == 0 && m.A > 0 && m.D > 0 && !m.moves()
 }
 
 // moveGradient moves the points of the op's gradient by (x, y); stripes
@@ -162,10 +186,15 @@ func (op *Op) moveGradient(x, y float32) {
 // a transform only moves lies in its clips as it would unmoved, which the
 // GPU's renderers cut in the frame's coordinates whatever the transform,
 // so the clips around it need no mask (gpu.Builder), and damage tracking has them change no more than
-// for drawing not moved (Differ). Clips are the same (MovedClip): a clip
-// pushed under a transform that only moves it reshapes none around it.
+// for drawing not moved (Differ). Clips are the same (MovedClipOp): a
+// clip pushed under a transform that only moves it, or that scales one
+// nothing masks along its axes, reshapes none around it.
 func Reshaped(s *Scene, op *Op) bool {
 	if op.Transform.Set && !op.Transform.moves() {
+		if op.Kind == OpPushClip {
+			o := MovedClipOp(op)
+			return o.Transform.Set
+		}
 		return true
 	}
 	start, end := int32(-1), int32(-1)
@@ -179,10 +208,13 @@ func Reshaped(s *Scene, op *Op) bool {
 			start, end = s.Effects[op.Start].Glyphs[0], s.Effects[op.Start].Glyphs[1]
 		}
 	}
-	if start >= 0 && start <= end && int(end) <= len(s.Glyphs) {
-		for _, g := range s.Glyphs[start:end] {
-			if g.Transform.Set && !g.Transform.moves() {
-				return true
+	if start >= 0 && start <= end && int(end) <= len(s.Glyphs) && len(s.GlyphTransforms) > 0 {
+		for i := start; i < end; i++ {
+			g := &s.Glyphs[i]
+			if g.TransformIdx != 0 {
+				if m := s.GlyphTransform(g); m.Set && !m.moves() {
+					return true
+				}
 			}
 		}
 	}
